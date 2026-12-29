@@ -3,7 +3,8 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 from app.core.config import settings
 
-engine = create_engine(settings.database_url, pool_pre_ping=True)
+# hide_parameters: SQL errors would otherwise put document text in the logs.
+engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -29,6 +30,21 @@ _ADDED_ENUM_VALUES = (
     ("auditaction", "request_changes"),
 )
 
+# The first release marked a document approved once a reviewer had decided every
+# word. No admin signed those off, so they go back into the review queue.
+_REOPEN_UNSIGNED_APPROVALS = """
+WITH reopened AS (
+    UPDATE documents SET status = 'needs_review'
+    WHERE status = 'approved' AND decided_by_id IS NULL
+    RETURNING id
+)
+INSERT INTO audit_logs (id, document_id, action, detail, timestamp)
+SELECT gen_random_uuid(), id, 'process',
+       'Reopened: approved before admin approval existed',
+       timezone('utc', now())
+FROM reopened
+"""
+
 
 def initialize_schema(bind=None) -> None:
     """Create tables and apply tiny additive dev migrations.
@@ -51,6 +67,7 @@ def initialize_schema(bind=None) -> None:
             connection.execute(
                 text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
             )
+        connection.execute(text(_REOPEN_UNSIGNED_APPROVALS))
 
 
 def get_db():

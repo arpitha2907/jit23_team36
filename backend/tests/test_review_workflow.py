@@ -6,8 +6,10 @@ import pytest
 from sqlalchemy import create_engine, text
 
 from app import manage
+from app.core.security import hash_password
 from app.db import models
 from app.db.database import initialize_schema
+from app.services.accounts import AmbiguousEmail
 
 PASSWORD = "correct-horse"
 
@@ -148,6 +150,45 @@ def test_nobody_approves_their_own_corrections(client, db_session, sign_in, docu
     assert _act(client, document, sign_in("admin"), "approve").status_code == 200
 
 
+def test_earlier_reviewer_still_cannot_approve(client, db_session, sign_in, document):
+    """Someone else redoing the work must not erase who did it first."""
+    first, second = sign_in("reviewer"), sign_in("reviewer")
+    _correct(client, document, first, 0, "Nime:")
+    _submitted(client, document, second)
+    manage.set_role(db_session, first["email"], "admin")
+    assert _act(client, document, first, "approve").status_code == 403
+
+
+def test_uploader_does_not_see_staff_identities_or_notes(client, sign_in, document):
+    reviewer, admin = sign_in("reviewer"), sign_in("admin")
+    _submitted(client, document, reviewer)
+    _act(client, document, admin, "request-changes", {"comment": "Internal remark"})
+    owner = document["owner"]["headers"]
+    for path in ("/documents", f"/documents/{document['id']}/result",
+                 f"/documents/{document['id']}/audit"):
+        body = client.get(path, headers=owner).text
+        for secret in (reviewer["email"], admin["email"], reviewer["id"], admin["id"],
+                       "Internal remark", "Two typos"):
+            assert secret not in body, (path, secret)
+
+
+def test_accounts_differing_only_in_case_are_never_confused(client, db_session):
+    for email in ("Twin@example.com", "TWIN@example.com"):
+        db_session.add(models.User(email=email, hashed_password=hash_password(PASSWORD)))
+    db_session.commit()
+    with pytest.raises(AmbiguousEmail):
+        manage.set_role(db_session, "twin@example.com", "admin")
+    assert manage.set_role(db_session, "TWIN@example.com", "admin").email == "TWIN@example.com"
+
+    def login(email):
+        return client.post(
+            "/auth/login", data={"username": email, "password": PASSWORD}
+        ).status_code
+
+    assert login("Twin@example.com") == 200
+    assert login("twin@example.com") == 401
+
+
 def test_changing_back_to_original_clears_the_correction(client, sign_in, document):
     reviewer = sign_in("reviewer")
     _correct(client, document, reviewer, 0, "Name:")
@@ -239,10 +280,15 @@ def test_database_from_the_first_release_is_upgraded(engine):
                 "CREATE TABLE users (id UUID PRIMARY KEY)",
                 "CREATE TABLE documents (id UUID PRIMARY KEY, status documentstatus)",
                 "CREATE TABLE document_fields (id UUID PRIMARY KEY)",
+                "INSERT INTO documents VALUES (gen_random_uuid(), 'approved')",
             ):
                 conn.execute(text(statement))
         initialize_schema(old)
         initialize_schema(old)  # and again: must be repeatable
+        with old.connect() as conn:
+            # "Approved" without an admin is reopened, once, and on the record.
+            assert conn.scalar(text("SELECT status FROM documents")) == "needs_review"
+            assert conn.scalar(text("SELECT count(*) FROM audit_logs")) == 1
         with old.begin() as conn:
             conn.execute(
                 text(

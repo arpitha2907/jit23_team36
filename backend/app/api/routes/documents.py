@@ -141,7 +141,8 @@ def _run_pipeline_and_store(
             )
             db.commit()
         except Exception as exc:  # noqa: BLE001 - surface any pipeline failure to the audit log
-            logger.exception("Processing document %s failed", document_id)
+            # Only the error type: messages can quote text from the document.
+            logger.error("Processing document %s failed: %s", document_id, type(exc).__name__)
             db.rollback()  # the session is unusable if the failure was a DB error
             doc.status = models.DocumentStatus.failed
             db.add(
@@ -149,7 +150,7 @@ def _run_pipeline_and_store(
                     document_id=doc.id,
                     user_id=doc.owner_id,
                     action=models.AuditAction.process,
-                    detail=f"Pipeline failed: {exc}",
+                    detail=f"Pipeline failed ({type(exc).__name__})",
                 )
             )
             db.commit()
@@ -274,7 +275,7 @@ def list_documents(
             ocr_languages=doc.ocr_languages,
             status=doc.status,
             owner_email=doc.owner.email,
-            submitted_by_email=_email(doc.submitted_by),
+            submitted_by_email=_staff_email(doc.submitted_by, user),
             created_at=doc.created_at,
             updated_at=doc.updated_at,
             flagged_count=flagged or 0,
@@ -286,6 +287,16 @@ def list_documents(
 
 def _email(user: models.User | None) -> str | None:
     return user.email if user else None
+
+
+def _is_staff(viewer: models.User) -> bool:
+    return viewer.role != models.UserRole.uploader
+
+
+def _staff_email(user: models.User | None, viewer: models.User) -> str | None:
+    """Anyone can register as an uploader, so they don't learn who on the
+    staff handled their document."""
+    return _email(user) if _is_staff(viewer) else None
 
 
 @router.get("/{document_id}/status")
@@ -320,7 +331,7 @@ def _result(doc: models.Document, user: models.User) -> dict:
             "suggestions": json.loads(f.suggestions) if f.suggestions else [],
             "accepted_correction": f.accepted_correction,
             "reviewed": f.reviewed,
-            "reviewed_by_email": _email(f.reviewed_by),
+            "reviewed_by_email": _staff_email(f.reviewed_by, user),
             "left": f.left,
             "top": f.top,
             "width": f.width,
@@ -337,12 +348,12 @@ def _result(doc: models.Document, user: models.User) -> dict:
         "status": doc.status,
         "original_filename": doc.original_filename,
         "owner_email": doc.owner.email,
-        "submitted_by_email": _email(doc.submitted_by),
+        "submitted_by_email": _staff_email(doc.submitted_by, user),
         "submitted_at": doc.submitted_at,
-        "review_note": doc.review_note,
-        "decided_by_email": _email(doc.decided_by),
+        "review_note": doc.review_note if _is_staff(user) else None,
+        "decided_by_email": _staff_email(doc.decided_by, user),
         "decided_at": doc.decided_at,
-        "admin_comment": doc.admin_comment,
+        "admin_comment": doc.admin_comment if _is_staff(user) else None,
         "allowed_actions": review_workflow.allowed_actions(doc, user),
         "raw_text": doc.raw_ocr_text,
         "corrected_text": doc.corrected_text,
@@ -499,14 +510,25 @@ def request_document_changes(
 
 
 @router.get("/{document_id}/audit")
-def get_audit(doc: models.Document = Depends(require_document_access())):
-    return [
-        {
+def get_audit(
+    doc: models.Document = Depends(require_document_access()),
+    viewer: models.User = Depends(get_current_user),
+):
+    # These details quote the notes staff write to each other.
+    internal = {
+        models.AuditAction.submit,
+        models.AuditAction.request_changes,
+        models.AuditAction.approve,
+    }
+
+    def entry(a: models.AuditLog) -> dict:
+        hidden = not _is_staff(viewer) and a.user_id not in (None, viewer.id)
+        return {
             "action": a.action,
-            "detail": a.detail,
+            "detail": None if hidden and a.action in internal else a.detail,
             "timestamp": a.timestamp.isoformat(),
-            "user_id": str(a.user_id) if a.user_id else None,
-            "user_email": _email(a.user),
+            "user_id": str(a.user_id) if a.user_id and not hidden else None,
+            "user_email": "Staff" if hidden else _email(a.user),
         }
-        for a in doc.audit_logs
-    ]
+
+    return [entry(a) for a in doc.audit_logs]

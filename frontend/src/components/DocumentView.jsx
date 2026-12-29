@@ -105,7 +105,7 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
     )
   }
 
-  const reviewed = Boolean(result.submitted_by_email) || result.status === 'approved'
+  const reviewed = Boolean(result.submitted_at) || result.status === 'approved'
   const canDecide = result.allowed_actions.includes('approve')
 
   return (

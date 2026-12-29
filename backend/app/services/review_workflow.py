@@ -36,9 +36,21 @@ def is_flagged(field: models.DocumentField) -> bool:
     return (field.fused_error_score or 0.0) >= fusion.REVIEW_THRESHOLD
 
 
+# "approve" is here because the first release logged each accepted word as one.
+# (A real approval ends the workflow, so it can't block a later decision.)
+_REVIEW_WORK = {
+    models.AuditAction.edit,
+    models.AuditAction.reject,
+    models.AuditAction.submit,
+    models.AuditAction.approve,
+}
+
+
 def _worked_on(doc: models.Document, user: models.User) -> bool:
-    return doc.submitted_by_id == user.id or any(
-        f.reviewed_by_id == user.id for f in doc.fields
+    """Judged from the audit trail, which remembers everyone who made a
+    decision; the fields only know who touched them last."""
+    return any(
+        a.user_id == user.id and a.action in _REVIEW_WORK for a in doc.audit_logs
     )
 
 
