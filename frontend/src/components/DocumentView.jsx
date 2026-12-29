@@ -1,0 +1,224 @@
+import { useEffect, useState } from 'react'
+import { downloadDocument, errorText, getAudit, getPreviewImageUrl, getResult } from '../api'
+import { AUDIT_ACTIONS, formatTime } from '../workflow'
+import ApprovalPanel from './ApprovalPanel'
+import ChangeSummary from './ChangeSummary'
+import { AlertIcon, DownloadIcon, FileTextIcon, InfoIcon } from './Icons'
+import ReviewTable from './ReviewTable'
+import StatusBadge from './StatusBadge'
+
+function ScanImage({ documentId, corrected, version, caption }) {
+  const [url, setUrl] = useState(null)
+  const [error, setError] = useState('')
+
+  // `version` changes whenever the document does, so corrections show up.
+  useEffect(() => {
+    let current = true
+    let objectUrl = null
+    setError('')
+    getPreviewImageUrl(documentId, corrected)
+      .then((next) => {
+        objectUrl = next
+        if (current) setUrl(next)
+        else URL.revokeObjectURL(next)
+      })
+      .catch(() => current && setError('The image could not be loaded.'))
+    return () => {
+      current = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [documentId, corrected, version])
+
+  return (
+    <figure className="preview-figure">
+      <figcaption className="text-sm">{caption}</figcaption>
+      {error ? <p className="muted">{error}</p> : url && <img src={url} alt={caption} />}
+    </figure>
+  )
+}
+
+export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
+  const [result, setResult] = useState(null)
+  const [audit, setAudit] = useState([])
+  const [version, setVersion] = useState(0)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let current = true
+    setResult(null)
+    setError('')
+    getResult(documentId)
+      .then((data) => current && setResult(data))
+      .catch((err) => current && setError(errorText(err, 'Could not open this document.')))
+    return () => {
+      current = false
+    }
+  }, [documentId])
+
+  useEffect(() => {
+    let current = true
+    getAudit(documentId)
+      .then((data) => current && setAudit(data))
+      .catch(() => current && setError('The audit trail could not be loaded.'))
+    return () => {
+      current = false
+    }
+  }, [documentId, version])
+
+  function handleUpdated(updated) {
+    setResult(updated)
+    setVersion((v) => v + 1)
+  }
+
+  async function handleDownload(kind) {
+    setError('')
+    try {
+      const url = URL.createObjectURL(await downloadDocument(documentId, kind))
+      const anchor = document.createElement('a')
+      const stem = result.original_filename.replace(/\.[^.]+$/, '')
+      const suffix = result.status === 'approved' ? 'approved' : 'DRAFT'
+      anchor.href = url
+      anchor.download = `${stem}-${suffix}.${kind === 'image' ? 'png' : 'txt'}`
+      anchor.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch {
+      // The error body is a blob here, so there is no message to read.
+      setError('Download failed. Try again.')
+    }
+  }
+
+  const alert = error && (
+    <p className="alert alert--error" role="alert">
+      <AlertIcon className="alert__icon" width={16} height={16} />
+      <span>{error}</span>
+    </p>
+  )
+
+  if (!result) {
+    return (
+      <section className="card stack">
+        <button type="button" className="btn btn--sm btn--back" onClick={onBack}>
+          Back to documents
+        </button>
+        {alert || <p role="status">Loading document…</p>}
+      </section>
+    )
+  }
+
+  const reviewed = Boolean(result.submitted_by_email) || result.status === 'approved'
+  const canDecide = result.allowed_actions.includes('approve')
+
+  return (
+    <>
+      <section className="card" aria-labelledby="document-heading">
+        <button type="button" className="btn btn--sm btn--back" onClick={onBack}>
+          Back to documents
+        </button>
+        <div className="card__header">
+          <div className="card__title-group">
+            <h1 id="document-heading" className="page-title">
+              {result.original_filename}
+            </h1>
+            <p className="text-sm muted">
+              {result.doc_type} · {result.ocr_languages} · uploaded by {result.owner_email}
+            </p>
+          </div>
+          <div className="results-header__aside">
+            <StatusBadge status={result.status} />
+            <div className="btn-row">
+              <button type="button" className="btn btn--sm" onClick={() => handleDownload('image')}>
+                <DownloadIcon width={15} height={15} />
+                Image
+              </button>
+              <button type="button" className="btn btn--sm" onClick={() => handleDownload('text')}>
+                <FileTextIcon width={15} height={15} />
+                Text
+              </button>
+            </div>
+          </div>
+        </div>
+        <div className="stack">
+          {alert}
+          {result.status !== 'approved' && (
+            <p className="text-sm muted">Downloads are marked DRAFT until an admin approves.</p>
+          )}
+          {result.review_note && (
+            <p className="alert alert--info">
+              <InfoIcon className="alert__icon" width={16} height={16} />
+              <span>
+                <strong>Reviewer {result.submitted_by_email}:</strong> {result.review_note}
+              </span>
+            </p>
+          )}
+          {result.admin_comment && (
+            <p className={`alert alert--${result.status === 'approved' ? 'success' : 'warning'}`}>
+              <InfoIcon className="alert__icon" width={16} height={16} />
+              <span>
+                <strong>Admin {result.decided_by_email}:</strong> {result.admin_comment}
+              </span>
+            </p>
+          )}
+        </div>
+      </section>
+
+      <section className="card" aria-labelledby="compare-heading">
+        <h2 id="compare-heading">Compare</h2>
+        <div className="compare">
+          <ScanImage documentId={documentId} corrected={false} version={0} caption="As scanned" />
+          <ScanImage documentId={documentId} corrected version={version} caption="With corrections" />
+        </div>
+      </section>
+
+      {reviewed && <ChangeSummary fields={result.fields} />}
+      {canDecide && <ApprovalPanel documentId={documentId} onUpdated={handleUpdated} />}
+
+      <ReviewTable
+        key={documentId}
+        result={result}
+        onUpdated={handleUpdated}
+        onUnsavedChange={onUnsavedChange}
+      />
+
+      <section className="card" aria-labelledby="text-heading">
+        <h2 id="text-heading">Document text</h2>
+        <p className="prose-box">{result.corrected_text ?? result.raw_text}</p>
+      </section>
+
+      <section className="card" aria-labelledby="audit-heading">
+        <h2 id="audit-heading">Audit trail</h2>
+        <div className="table-scroll">
+          <table className="table" role="table">
+            <caption className="sr-only">Every recorded action, oldest first.</caption>
+            <thead role="rowgroup">
+              <tr role="row">
+                {['Action', 'Detail', 'By', 'When'].map((h) => (
+                  <th key={h} role="columnheader" scope="col">
+                    {h}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody role="rowgroup">
+              {audit.map((a, i) => (
+                <tr role="row" key={`${a.timestamp}-${i}`}>
+                  <td role="cell" data-label="Action">
+                    <span className="badge">{AUDIT_ACTIONS[a.action] ?? a.action}</span>
+                  </td>
+                  <td role="cell" data-label="Detail">
+                    {a.detail}
+                  </td>
+                  <td role="cell" data-label="By">
+                    {a.user_email ?? 'System'}
+                  </td>
+                  <td role="cell" data-label="When">
+                    {formatTime(a.timestamp)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </>
+  )
+}

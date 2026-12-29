@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { getResult, getStatus, uploadDocument } from '../api'
+import { errorText, getStatus, uploadDocument } from '../api'
 import { AlertIcon, CheckCircleIcon, CloseIcon, ImageIcon, InfoIcon, UploadIcon } from './Icons'
 
 // First-ever upload after the backend starts has to download/load the BERT
@@ -14,7 +14,7 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export default function Upload({ onResult }) {
+export default function Upload({ onProcessed }) {
   const [file, setFile] = useState(null)
   const [docType, setDocType] = useState('generic')
   const [ocrLanguages, setOcrLanguages] = useState('eng')
@@ -24,6 +24,15 @@ export default function Upload({ onResult }) {
   const [dragging, setDragging] = useState(false)
   const [thumbUrl, setThumbUrl] = useState(null)
   const inputRef = useRef(null)
+  // Leaving the page stops polling, so a finished upload can't pull the user
+  // away from whatever they opened next.
+  const cancelled = useRef(false)
+  useEffect(() => {
+    cancelled.current = false
+    return () => {
+      cancelled.current = true
+    }
+  }, [])
 
   // Local thumbnail for the chosen file; revoked whenever it's replaced.
   useEffect(() => {
@@ -40,19 +49,18 @@ export default function Upload({ onResult }) {
     setPendingId(id)
     for (let i = 0; i < POLL_ATTEMPTS; i++) {
       const { status } = await getStatus(id)
-      if (status === 'needs_review' || status === 'approved') {
-        const result = await getResult(id)
-        onResult(result)
-        setMessage({ tone: 'success', text: 'Processing complete — review the fields below.' })
-        setPendingId(null)
-        return
-      }
+      if (cancelled.current) return
       if (status === 'failed') {
         setMessage({
           tone: 'error',
-          text: 'Processing failed on the server. Check `docker compose logs backend`.',
+          text: 'This scan could not be processed. Check that the image opens, then try again.',
         })
         setPendingId(null)
+        return
+      }
+      if (status !== 'processing') {
+        setPendingId(null)
+        onProcessed(id)
         return
       }
       await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
@@ -76,7 +84,7 @@ export default function Upload({ onResult }) {
     } catch (err) {
       setMessage({
         tone: 'error',
-        text: 'Upload failed: ' + (err?.response?.data?.detail || err.message),
+        text: 'Upload failed: ' + errorText(err),
       })
     } finally {
       setBusy(false)
@@ -92,7 +100,7 @@ export default function Upload({ onResult }) {
     } catch (err) {
       setMessage({
         tone: 'error',
-        text: 'Check failed: ' + (err?.response?.data?.detail || err.message),
+        text: 'Check failed: ' + errorText(err),
       })
     } finally {
       setBusy(false)
@@ -133,8 +141,7 @@ export default function Upload({ onResult }) {
     <section className="card upload-card" aria-labelledby="upload-heading">
       <div className="card__header">
         <div className="card__title-group">
-          <span className="card__eyebrow">Step 1</span>
-          <h2 id="upload-heading">Start a document review</h2>
+          <h2 id="upload-heading">Upload a document</h2>
           <p className="text-sm muted">
             Choose the document type first so structured fields receive the right checks.
           </p>

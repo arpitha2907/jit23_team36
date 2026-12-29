@@ -39,8 +39,40 @@ export async function login(email, password) {
   return data
 }
 
-export async function register(email, password, role = 'uploader') {
-  const { data } = await client.post('/auth/register', { email, password, role })
+export async function register(email, password) {
+  const { data } = await client.post('/auth/register', { email, password })
+  return data
+}
+
+export async function getMe() {
+  const { data } = await client.get('/auth/me')
+  return data
+}
+
+export async function getUsers() {
+  const { data } = await client.get('/auth/users')
+  return data
+}
+
+export async function setUserRole(id, role) {
+  const { data } = await client.patch(`/auth/users/${id}/role`, { role })
+  return data
+}
+
+// FastAPI sends `detail` as a string for our own errors, but as a list of
+// objects for validation errors.
+export function errorText(err, fallback = 'Something went wrong. Try again.') {
+  const detail = err?.response?.data?.detail
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail.map((d) => d.msg.replace(/^Value error, /, '')).join('. ')
+  }
+  if (err?.code === 'ERR_NETWORK') return 'Can’t reach the server. Check that it is running.'
+  return fallback
+}
+
+export async function listDocuments({ status, limit, offset } = {}) {
+  const { data } = await client.get('/documents', { params: { status, limit, offset } })
   return data
 }
 
@@ -70,6 +102,21 @@ export async function submitCorrections(id, decisions) {
   return data
 }
 
+export async function submitForApproval(id, note) {
+  const { data } = await client.post(`/documents/${id}/submit`, { note })
+  return data
+}
+
+export async function approveDocument(id, comment) {
+  const { data } = await client.post(`/documents/${id}/approve`, { comment })
+  return data
+}
+
+export async function requestChanges(id, comment) {
+  const { data } = await client.post(`/documents/${id}/request-changes`, { comment })
+  return data
+}
+
 export async function getAudit(id) {
   const { data } = await client.get(`/documents/${id}/audit`)
   return data
@@ -78,22 +125,18 @@ export async function getAudit(id) {
 // Fetched as a blob (not a plain <img src="...">) because the endpoint
 // requires the same JWT auth header as everything else, which a bare <img>
 // tag can't send.
-export async function getPreviewImageUrl(id) {
+export async function getPreviewImageUrl(id, corrected = true) {
   const response = await client.get(`/documents/${id}/preview-image`, {
+    params: { corrected },
     responseType: 'blob',
   })
   return URL.createObjectURL(response.data)
 }
 
-export async function downloadDocumentImage(id) {
-  const { data } = await client.get(`/documents/${id}/download/image`, {
-    responseType: 'blob',
-  })
-  return data
-}
-
-export async function downloadDocumentText(id) {
-  const { data } = await client.get(`/documents/${id}/download/text`, {
+// The approved/DRAFT suffix lives here rather than in the Content-Disposition
+// header, which browsers hide from cross-origin scripts.
+export async function downloadDocument(id, kind) {
+  const { data } = await client.get(`/documents/${id}/download/${kind}`, {
     responseType: 'blob',
   })
   return data

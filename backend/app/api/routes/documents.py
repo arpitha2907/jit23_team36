@@ -1,18 +1,33 @@
 import json
+import logging
 import os
 import re
 import uuid
+from datetime import datetime, timedelta
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func
+from sqlalchemy.orm import Session, joinedload
 
 from app import schemas
 from app.api.deps import get_current_user, require_document_access
 from app.core.config import settings
 from app.db import models
 from app.db.database import SessionLocal, get_db
-from app.services import document_context, languages, ocr_service, pipeline, render_preview, storage
+from app.services import (
+    document_context,
+    fusion,
+    languages,
+    ocr_service,
+    pipeline,
+    preprocessing,
+    render_preview,
+    review_workflow,
+    storage,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -26,6 +41,11 @@ _IMAGE_SIGNATURES = (
 )
 
 
+# Processing runs in memory, so a server restart abandons it. Anything this
+# old is reported as failed instead of "processing" forever.
+_PROCESSING_TIMEOUT = timedelta(minutes=30)
+
+
 def _looks_like_image(raw_bytes: bytes) -> bool:
     return any(raw_bytes.startswith(sig) for sig in _IMAGE_SIGNATURES)
 
@@ -34,6 +54,36 @@ def _download_stem(filename: str | None) -> str:
     stem = os.path.splitext(os.path.basename(filename or "document"))[0]
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
     return stem or "document"
+
+
+def _temp_path(document_id: uuid.UUID) -> str:
+    return os.path.join(settings.upload_dir, f"{document_id}.tmp")
+
+
+def _fail_abandoned(db: Session) -> None:
+    cutoff = datetime.utcnow() - _PROCESSING_TIMEOUT
+    abandoned = (
+        db.query(models.Document)
+        .filter(
+            models.Document.status == models.DocumentStatus.processing,
+            models.Document.created_at < cutoff,
+        )
+        .all()
+    )
+    for doc in abandoned:
+        doc.status = models.DocumentStatus.failed
+        db.add(
+            models.AuditLog(
+                document_id=doc.id,
+                action=models.AuditAction.process,
+                detail="Processing was interrupted; upload the document again",
+            )
+        )
+        # The unencrypted working copy must not outlive processing.
+        if os.path.exists(_temp_path(doc.id)):
+            os.remove(_temp_path(doc.id))
+    if abandoned:
+        db.commit()
 
 
 def _run_pipeline_and_store(
@@ -58,6 +108,7 @@ def _run_pipeline_and_store(
             doc.status = models.DocumentStatus.needs_review
             doc.image_width = result["image_width"]
             doc.image_height = result["image_height"]
+            doc.deskew_angle = result["deskew_angle"]
             for f in result["fields"]:
                 db.add(
                     models.DocumentField(
@@ -65,6 +116,7 @@ def _run_pipeline_and_store(
                         token=f["token"],
                         start_offset=f["index"],
                         end_offset=f["index"],
+                        line_index=f["line_index"],
                         ocr_confidence=f["ocr_confidence"],
                         rule_flag=f["rule_flag"],
                         nlp_flag=f["nlp_flag"],
@@ -89,6 +141,8 @@ def _run_pipeline_and_store(
             )
             db.commit()
         except Exception as exc:  # noqa: BLE001 - surface any pipeline failure to the audit log
+            logger.exception("Processing document %s failed", document_id)
+            db.rollback()  # the session is unusable if the failure was a DB error
             doc.status = models.DocumentStatus.failed
             db.add(
                 models.AuditLog(
@@ -138,7 +192,7 @@ def upload_document(
     # permanent artifact on disk (encrypted_path) is always encrypted.
     # Named purely from the server-generated doc_id -- never the
     # client-supplied filename -- to rule out path traversal.
-    temp_path = os.path.join(settings.upload_dir, f"{doc_id}.tmp")
+    temp_path = _temp_path(doc_id)
     with open(temp_path, "wb") as f:
         f.write(raw_bytes)
 
@@ -147,7 +201,7 @@ def upload_document(
         owner_id=user.id,
         doc_type=document_context.normalize_document_type(doc_type.value),
         ocr_languages=normalized_languages,
-        original_filename=file.filename,
+        original_filename=file.filename or "document",
         encrypted_image_path=encrypted_path,
         status=models.DocumentStatus.processing,
     )
@@ -173,13 +227,86 @@ def upload_document(
     return doc
 
 
+@router.get("", response_model=list[schemas.DocumentSummary])
+def list_documents(
+    status: models.DocumentStatus | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Uploaders see their own documents; reviewers and admins see all."""
+    _fail_abandoned(db)
+    field = models.DocumentField
+    counts = (
+        db.query(
+            field.document_id,
+            func.sum(
+                case((field.fused_error_score >= fusion.REVIEW_THRESHOLD, 1), else_=0)
+            ).label("flagged"),
+            func.count(field.accepted_correction).label("corrected"),
+        )
+        .group_by(field.document_id)
+        .subquery()
+    )
+    query = (
+        db.query(models.Document, counts.c.flagged, counts.c.corrected)
+        .outerjoin(counts, counts.c.document_id == models.Document.id)
+        .options(
+            joinedload(models.Document.owner), joinedload(models.Document.submitted_by)
+        )
+    )
+    if user.role == models.UserRole.uploader:
+        query = query.filter(models.Document.owner_id == user.id)
+    if status is not None:
+        query = query.filter(models.Document.status == status)
+    rows = (
+        query.order_by(models.Document.created_at.desc(), models.Document.id)
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [
+        schemas.DocumentSummary(
+            id=doc.id,
+            original_filename=doc.original_filename,
+            doc_type=doc.doc_type or "generic",
+            ocr_languages=doc.ocr_languages,
+            status=doc.status,
+            owner_email=doc.owner.email,
+            submitted_by_email=_email(doc.submitted_by),
+            created_at=doc.created_at,
+            updated_at=doc.updated_at,
+            flagged_count=flagged or 0,
+            corrected_count=corrected or 0,
+        )
+        for doc, flagged, corrected in rows
+    ]
+
+
+def _email(user: models.User | None) -> str | None:
+    return user.email if user else None
+
+
 @router.get("/{document_id}/status")
-def get_status(doc: models.Document = Depends(require_document_access())):
+def get_status(
+    doc: models.Document = Depends(require_document_access()),
+    db: Session = Depends(get_db),
+):
+    if doc.status == models.DocumentStatus.processing:
+        _fail_abandoned(db)
     return {"status": doc.status}
 
 
 @router.get("/{document_id}/result", response_model=schemas.DocumentResult)
-def get_result(doc: models.Document = Depends(require_document_access())):
+def get_result(
+    doc: models.Document = Depends(require_document_access()),
+    user: models.User = Depends(get_current_user),
+):
+    return _result(doc, user)
+
+
+def _result(doc: models.Document, user: models.User) -> dict:
     fields = [
         {
             "id": str(f.id),
@@ -189,9 +316,11 @@ def get_result(doc: models.Document = Depends(require_document_access())):
             "nlp_flag": f.nlp_flag,
             "ml_score": f.ml_score,
             "fused_error_score": f.fused_error_score,
+            "flagged": review_workflow.is_flagged(f),
             "suggestions": json.loads(f.suggestions) if f.suggestions else [],
             "accepted_correction": f.accepted_correction,
             "reviewed": f.reviewed,
+            "reviewed_by_email": _email(f.reviewed_by),
             "left": f.left,
             "top": f.top,
             "width": f.width,
@@ -206,6 +335,15 @@ def get_result(doc: models.Document = Depends(require_document_access())):
         "doc_type": doc.doc_type or "generic",
         "ocr_languages": doc.ocr_languages or "eng",
         "status": doc.status,
+        "original_filename": doc.original_filename,
+        "owner_email": doc.owner.email,
+        "submitted_by_email": _email(doc.submitted_by),
+        "submitted_at": doc.submitted_at,
+        "review_note": doc.review_note,
+        "decided_by_email": _email(doc.decided_by),
+        "decided_at": doc.decided_at,
+        "admin_comment": doc.admin_comment,
+        "allowed_actions": review_workflow.allowed_actions(doc, user),
         "raw_text": doc.raw_ocr_text,
         "corrected_text": doc.corrected_text,
         "image_width": doc.image_width,
@@ -214,22 +352,23 @@ def get_result(doc: models.Document = Depends(require_document_access())):
     }
 
 
-@router.get("/{document_id}/preview-image")
-def get_preview_image(
-    doc: models.Document = Depends(require_document_access()),
-):
-    """Renders the original scan with accepted corrections overlaid at each
-    corrected word's original bounding-box position -- everything else is
-    left as the real scanned pixels."""
+def _render(doc: models.Document, corrected: bool = True) -> bytes:
+    """The straightened scan, with corrections drawn at each corrected word's
+    position -- everything else is left as the real scanned pixels."""
     if not doc.image_width or not doc.image_height:
         raise HTTPException(
             status_code=409, detail="Document hasn't finished processing yet"
         )
-
     try:
-        base_image_bytes = storage.load_decrypted_file(doc.encrypted_image_path)
+        base_image_bytes = preprocessing.straighten_original(
+            storage.load_decrypted_file(doc.encrypted_image_path), doc.deskew_angle
+        )
     except Exception:
-        base_image_bytes = None
+        # Corrections on a blank page would look like the real document.
+        logger.exception("Could not load the stored scan for document %s", doc.id)
+        raise HTTPException(
+            status_code=500, detail="The stored scan could not be opened"
+        ) from None
 
     words = [
         {
@@ -242,12 +381,28 @@ def get_preview_image(
             "conf": f.ocr_confidence,
         }
         for f in doc.fields
-        if f.left is not None and f.accepted_correction and f.accepted_correction != f.token
+        if corrected and f.left is not None and f.accepted_correction
     ]
-    png_bytes = render_preview.render_layout_image(
+    return render_preview.render_layout_image(
         doc.image_width, doc.image_height, words, base_image_bytes=base_image_bytes
     )
-    return Response(content=png_bytes, media_type="image/png")
+
+
+def _download_headers(doc: models.Document, extension: str) -> dict:
+    # Only an admin-approved document may look like a final one.
+    approved = doc.status == models.DocumentStatus.approved
+    suffix = "approved" if approved else "DRAFT"
+    filename = f"{_download_stem(doc.original_filename)}-{suffix}.{extension}"
+    return {"Content-Disposition": f'attachment; filename="{filename}"'}
+
+
+@router.get("/{document_id}/preview-image")
+def get_preview_image(
+    corrected: bool = True,
+    doc: models.Document = Depends(require_document_access()),
+):
+    """The document with corrections, or as scanned with corrected=false."""
+    return Response(content=_render(doc, corrected), media_type="image/png")
 
 
 @router.get("/{document_id}/download/image")
@@ -255,37 +410,10 @@ def download_preview_image(
     doc: models.Document = Depends(require_document_access()),
 ):
     """Download the reviewer-edited document as a layout-preserving PNG."""
-    if not doc.image_width or not doc.image_height:
-        raise HTTPException(
-            status_code=409, detail="Document hasn't finished processing yet"
-        )
-
-    try:
-        base_image_bytes = storage.load_decrypted_file(doc.encrypted_image_path)
-    except Exception:
-        base_image_bytes = None
-
-    words = [
-        {
-            "text": f.accepted_correction,
-            "left": f.left,
-            "top": f.top,
-            "width": f.width,
-            "height": f.height,
-            "is_label_token": f.is_label_token,
-            "conf": f.ocr_confidence,
-        }
-        for f in doc.fields
-        if f.left is not None and f.accepted_correction and f.accepted_correction != f.token
-    ]
-    png_bytes = render_preview.render_layout_image(
-        doc.image_width, doc.image_height, words, base_image_bytes=base_image_bytes
-    )
-    filename = f"{_download_stem(doc.original_filename)}-corrected.png"
     return Response(
-        content=png_bytes,
+        content=_render(doc),
         media_type="image/png",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers=_download_headers(doc, "png"),
     )
 
 
@@ -299,51 +427,75 @@ def download_corrected_text(
             status_code=409, detail="Document is still being processed"
         )
     text = doc.corrected_text if doc.corrected_text is not None else doc.raw_ocr_text or ""
-    filename = f"{_download_stem(doc.original_filename)}-corrected.txt"
     return Response(
         content=text,
         media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers=_download_headers(doc, "txt"),
     )
 
 
-@router.post("/{document_id}/correct")
+def _change(db: Session, doc: models.Document, user: models.User, action, *args) -> dict:
+    """Run one workflow action and return the updated document."""
+    # Lock the row and re-read it, so two people acting at once can't both
+    # succeed on the state they each saw.
+    db.refresh(doc, with_for_update=True)
+    try:
+        action(db, doc, user, *args)
+    except review_workflow.NotAllowed as exc:
+        db.rollback()
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except review_workflow.WorkflowError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    return _result(doc, user)
+
+
+@router.post("/{document_id}/correct", response_model=schemas.DocumentResult)
 def submit_corrections(
     payload: schemas.CorrectionSubmission,
     db: Session = Depends(get_db),
-    doc: models.Document = Depends(
-        require_document_access(models.UserRole.reviewer, models.UserRole.admin)
-    ),
+    doc: models.Document = Depends(require_document_access()),
     user: models.User = Depends(get_current_user),
 ):
-    ordered_fields = sorted(doc.fields, key=lambda x: x.start_offset)
-    tokens = [f.token for f in ordered_fields]
-    fields_by_id = {str(f.id): f for f in doc.fields}
+    """Reviewer: save decisions. Can be repeated until submitted."""
+    return _change(db, doc, user, review_workflow.apply_corrections, payload.decisions)
 
-    for decision in payload.decisions:
-        field = fields_by_id.get(decision.field_id)
-        if field is None:
-            continue
-        if decision.accept and decision.corrected_value:
-            field.accepted_correction = decision.corrected_value
-            tokens[field.start_offset] = decision.corrected_value
-        field.reviewed = True
-        db.add(
-            models.AuditLog(
-                document_id=doc.id,
-                user_id=user.id,
-                action=models.AuditAction.approve
-                if decision.accept
-                else models.AuditAction.reject,
-                detail=f"field={field.token} -> {decision.corrected_value}",
-            )
-        )
 
-    doc.corrected_text = " ".join(tokens)
-    if doc.fields and all(f.reviewed for f in doc.fields):
-        doc.status = models.DocumentStatus.approved
-    db.commit()
-    return {"status": "ok", "corrected_text": doc.corrected_text}
+@router.post("/{document_id}/submit", response_model=schemas.DocumentResult)
+def submit_for_approval(
+    payload: schemas.SubmitForApproval,
+    db: Session = Depends(get_db),
+    doc: models.Document = Depends(require_document_access()),
+    user: models.User = Depends(get_current_user),
+):
+    """Reviewer: hand the finished review to an admin."""
+    return _change(db, doc, user, review_workflow.submit, payload.note)
+
+
+@router.post("/{document_id}/approve", response_model=schemas.DocumentResult)
+def approve_document(
+    payload: schemas.ApprovalDecision,
+    db: Session = Depends(get_db),
+    doc: models.Document = Depends(require_document_access()),
+    user: models.User = Depends(get_current_user),
+):
+    """Admin: sign the document off. It becomes read-only."""
+    return _change(db, doc, user, review_workflow.approve, payload.comment)
+
+
+@router.post("/{document_id}/request-changes", response_model=schemas.DocumentResult)
+def request_document_changes(
+    payload: schemas.ChangeRequest,
+    db: Session = Depends(get_db),
+    doc: models.Document = Depends(require_document_access()),
+    user: models.User = Depends(get_current_user),
+):
+    """Admin: send the document back to the reviewer with a comment."""
+    return _change(db, doc, user, review_workflow.request_changes, payload.comment)
 
 
 @router.get("/{document_id}/audit")
@@ -354,6 +506,7 @@ def get_audit(doc: models.Document = Depends(require_document_access())):
             "detail": a.detail,
             "timestamp": a.timestamp.isoformat(),
             "user_id": str(a.user_id) if a.user_id else None,
+            "user_email": _email(a.user),
         }
         for a in doc.audit_logs
     ]

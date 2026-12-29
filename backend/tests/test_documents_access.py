@@ -1,9 +1,13 @@
 import uuid
 
+import cv2
+import numpy as np
+
 from app.db import models
+from app.services import storage
 
 
-def _register_and_login(client, email: str, password: str = "hunter2") -> str:
+def _register_and_login(client, email: str, password: str = "hunter22") -> str:
     client.post("/auth/register", json={"email": email, "password": password})
     resp = client.post("/auth/login", data={"username": email, "password": password})
     return resp.json()["access_token"]
@@ -84,11 +88,14 @@ def test_upload_temp_file_is_named_from_doc_id_not_client_filename(client, tmp_p
     assert not any("etc" in n or "passwd" in n or ".." in n for n in names)
 
 
-def test_downloads_require_access_and_return_correct_formats(client, db_session):
+def test_downloads_require_access_and_return_correct_formats(client, db_session, tmp_path):
     token = _register_and_login(client, "download-owner@example.com")
     user = db_session.query(models.User).filter_by(email="download-owner@example.com").first()
     doc = _make_document(db_session, user.id)
     doc.corrected_text = "Name: Anish Raj"
+    doc.encrypted_image_path = str(tmp_path / "scan.enc")
+    ok, png = cv2.imencode(".png", np.full((600, 800, 3), 255, np.uint8))
+    storage.save_encrypted_file(png.tobytes(), doc.encrypted_image_path)
     db_session.commit()
 
     headers = _auth_headers(token)

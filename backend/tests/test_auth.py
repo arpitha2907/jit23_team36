@@ -7,7 +7,7 @@ from app.db import models
 def test_register_ignores_client_supplied_role(client, db_session):
     resp = client.post(
         "/auth/register",
-        json={"email": "escalate@example.com", "password": "hunter2", "role": "admin"},
+        json={"email": "escalate@example.com", "password": "hunter22", "role": "admin"},
     )
     assert resp.status_code == 200
     assert resp.json()["role"] == "uploader"
@@ -19,11 +19,11 @@ def test_register_ignores_client_supplied_role(client, db_session):
 def test_role_update_requires_admin(client):
     client.post(
         "/auth/register",
-        json={"email": "plain-uploader@example.com", "password": "hunter2"},
+        json={"email": "plain-uploader@example.com", "password": "hunter22"},
     )
     login = client.post(
         "/auth/login",
-        data={"username": "plain-uploader@example.com", "password": "hunter2"},
+        data={"username": "plain-uploader@example.com", "password": "hunter22"},
     )
     token = login.json()["access_token"]
 

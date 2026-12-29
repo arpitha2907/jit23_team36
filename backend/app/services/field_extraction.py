@@ -8,6 +8,7 @@ provides (block_num/par_num/line_num group words into lines) plus a
 configurable list of common field labels found on government ID documents.
 """
 import difflib
+import re
 from typing import List, Optional, Tuple
 
 # Default set of field labels commonly found on government ID documents.
@@ -24,8 +25,15 @@ KNOWN_LABELS = [
     "Address",
     "ID Number",
     "Aadhaar Number",
+    "Aadhaar No",
+    "PAN",
     "PAN Number",
+    "PAN No",
+    "Permanent Account Number",
     "Passport Number",
+    "Passport No",
+    "PIN Code",
+    "Sex",
     "Issuing Authority",
     "Place of Birth",
     "Date of Issue",
@@ -33,13 +41,47 @@ KNOWN_LABELS = [
     "Valid Until",
     "Valid From",
     "Father's Name",
+    "Mother's Name",
+    "Husband's Name",
 ]
 
-_MATCH_THRESHOLD = 0.6
+# High enough that prose doesn't become a label ("General" ~ "Gender" is 0.77).
+_MATCH_THRESHOLD = 0.8
+# Labels shorter than this must match exactly ("Plan" ~ "PAN" is 0.86).
+_MIN_FUZZY_LABEL_LENGTH = 5
 _MAX_LABEL_TOKENS = 4
+# More words than this before a colon is a sentence, not a field label.
+_MAX_COLON_LABEL_TOKENS = 6
+
+# "DOB:15/08/1998" or ":15/08/1998" read as a single OCR word. The prefix has
+# no digits, so times stay whole, and "://" is left alone.
+_GLUED_LABEL = re.compile(r"([^\d:]*:)([^/\s].*)")
 
 
-def _group_lines(words: List[dict]) -> List[List[int]]:
+def split_glued_labels(words: List[dict]) -> List[dict]:
+    """Splits "label:value" words in two, so the value gets checked instead
+    of being swallowed by its label. Box widths are shared by text length."""
+    result = []
+    for w in words:
+        match = _GLUED_LABEL.fullmatch(w["text"])
+        if not match:
+            result.append(w)
+            continue
+        label, value = match.groups()
+        label_width = round((w.get("width") or 0) * len(label) / len(w["text"]))
+        result.append({**w, "text": label, "width": label_width})
+        result.append(
+            {
+                **w,
+                "text": value,
+                "left": (w.get("left") or 0) + label_width,
+                "width": (w.get("width") or 0) - label_width,
+            }
+        )
+    return result
+
+
+def group_lines(words: List[dict]) -> List[List[int]]:
     """Groups word indices by (block_num, par_num, line_num), preserving
     Tesseract's original reading order within and across lines."""
     lines: List[List[int]] = []
@@ -57,11 +99,49 @@ def _group_lines(words: List[dict]) -> List[List[int]]:
     return lines
 
 
-def _find_colon_split(line_indices: List[int], words: List[dict]) -> Optional[int]:
+def line_numbers(words: List[dict]) -> List[int]:
+    """The 0-based text line each word sits on."""
+    numbers = [0] * len(words)
+    for number, line in enumerate(group_lines(words)):
+        for idx in line:
+            numbers[idx] = number
+    return numbers
+
+
+def _similarity(text: str, label: str) -> float:
+    if len(label) < _MIN_FUZZY_LABEL_LENGTH:
+        return float(text.lower() == label.lower())
+    return difflib.SequenceMatcher(None, text.lower(), label.lower()).ratio()
+
+
+def _find_colon_labels(
+    line_indices: List[int], words: List[dict]
+) -> List[Tuple[int, int, str]]:
+    """(start, end, label) positions of every "Label:" on the line. The first
+    may be any short phrase; later ones must be known labels, so that a line
+    such as "DOB: 15/08/1998 Gender: Male" yields two separate fields."""
+    labels: List[Tuple[int, int, str]] = []
     for pos, idx in enumerate(line_indices):
-        if ":" in words[idx]["text"]:
-            return pos
-    return None
+        if not words[idx]["text"].endswith(":"):
+            continue
+        end = pos + 1
+        previous_end = labels[-1][1] if labels else 0
+        texts = [words[i]["text"] for i in line_indices[previous_end:end]]
+        if not labels:
+            text = " ".join(texts).strip(" :")
+            if text and len(texts) <= _MAX_COLON_LABEL_TOKENS:
+                labels.append((0, end, text))
+            continue
+        best = None
+        for length in range(1, min(_MAX_LABEL_TOKENS + 1, len(texts)) + 1):
+            text = " ".join(texts[-length:]).strip(" :")
+            for known in KNOWN_LABELS:
+                ratio = _similarity(text, known)
+                if ratio >= _MATCH_THRESHOLD and (best is None or ratio > best[0]):
+                    best = (ratio, end - length, known)
+        if best:
+            labels.append((best[1], end, best[2]))
+    return labels
 
 
 def _best_label_match(
@@ -87,9 +167,7 @@ def _best_label_match(
         if not prefix_text:
             continue
         for label in KNOWN_LABELS:
-            ratio = difflib.SequenceMatcher(
-                None, prefix_text.lower(), label.lower()
-            ).ratio()
+            ratio = _similarity(prefix_text, label)
             if ratio > best_ratio:
                 best_ratio = ratio
                 best = (length, label)
@@ -114,25 +192,20 @@ def annotate_field_labels(words: List[dict]) -> List[dict]:
         w["is_label_token"] = False
         w["field_label"] = None
 
-    for line_indices in _group_lines(words):
-        colon_pos = _find_colon_split(line_indices, words)
-        if colon_pos is not None:
-            label_end = colon_pos + 1  # include the colon token itself
-            label_text = " ".join(
-                words[i]["text"] for i in line_indices[:label_end]
-            ).strip(" :")
-            if not label_text:
-                continue
-        else:
+    for line_indices in group_lines(words):
+        labels = _find_colon_labels(line_indices, words)
+        if not labels:
             match = _best_label_match(line_indices, words)
             if not match:
                 continue
-            label_end, label_text = match
+            labels = [(0, match[0], match[1])]
 
-        for pos, idx in enumerate(line_indices):
-            if pos < label_end:
+        for number, (start, end, label_text) in enumerate(labels):
+            is_last = number + 1 == len(labels)
+            value_end = len(line_indices) if is_last else labels[number + 1][0]
+            for idx in line_indices[start:end]:
                 annotated[idx]["is_label_token"] = True
-            else:
+            for idx in line_indices[end:value_end]:
                 annotated[idx]["field_label"] = label_text
 
     return annotated

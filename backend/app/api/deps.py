@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
@@ -47,7 +49,7 @@ def require_document_access(*roles: models.UserRole):
     """
 
     def checker(
-        document_id: str,
+        document_id: uuid.UUID,
         db: Session = Depends(get_db),
         user: models.User = Depends(get_current_user),
     ) -> models.Document:
