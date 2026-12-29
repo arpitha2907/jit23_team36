@@ -3,6 +3,7 @@
 preprocess -> OCR -> field extraction -> rules/NLP/ML detection
 -> fusion -> correction suggestions.
 """
+import logging
 
 from app.services import (
     correction,
@@ -17,7 +18,17 @@ from app.services import (
     preprocessing,
 )
 
-SUGGESTION_THRESHOLD = 0.4
+logger = logging.getLogger(__name__)
+
+
+def join_lines(tokens: list[str], lines: list[int | None]) -> str:
+    """Document text with the scan's line breaks."""
+    text = ""
+    for i, token in enumerate(tokens):
+        if i:
+            text += " " if lines[i] == lines[i - 1] else "\n"
+        text += token
+    return text
 
 
 def process_document(
@@ -26,82 +37,71 @@ def process_document(
     ocr_languages: str | list[str] | None = None,
 ) -> dict:
     normalized_languages = languages.normalize_language_codes(ocr_languages)
-    processed_image = preprocessing.preprocess_image(image_path)
-
+    processed_image, deskew_angle = preprocessing.preprocess_image(image_path)
     image_height, image_width = processed_image.shape[:2]
 
     ocr_result = ocr_service.run_ocr(processed_image, languages=normalized_languages)
-
     words = field_extraction.annotate_field_labels(
-        ocr_result["words"]
+        field_extraction.split_glued_labels(ocr_result["words"])
     )
-
     tokens = [w["text"] for w in words]
+    lines = field_extraction.line_numbers(words)
     normalized_doc_type = document_context.normalize_document_type(doc_type)
 
     # Structured fields get deterministic validators.  Only values where
     # language context is meaningful are sent through the expensive model.
+    rule_flags, rule_suggestions = document_context.check_structured_values(
+        words, normalized_doc_type
+    )
+    nlp_flags = [
+        document_context.should_run_dictionary_check(w, normalized_doc_type)
+        and nlp_check.nlp_flag(w["text"], languages=normalized_languages)
+        for w in words
+    ]
     context_indices = [
         i
-        for i, word in enumerate(words)
-        if document_context.should_run_context_model(word, normalized_doc_type)
+        for i, w in enumerate(words)
+        if document_context.should_run_context_model(w, normalized_doc_type)
     ]
-    surprisal_by_index = {}
 
-    # ---------------------------------------------------------
-    # BATCHED ML INFERENCE
-    # ---------------------------------------------------------
-    # Previously token_surprisal() was called inside the loop,
-    # causing one transformer forward pass per OCR token.
-    #
-    # Now all token surprisals are calculated in batches.
-    # ---------------------------------------------------------
+    # ML is best-effort: without model weights the rules and dictionary
+    # layers still work, but say so in the log rather than hiding it.
+    surprisal = {}
+    if context_indices:
+        try:
+            surprisal = dict(
+                zip(
+                    context_indices,
+                    ml_context.batch_token_surprisal(
+                        tokens,
+                        _indices=context_indices,
+                        language_codes=normalized_languages,
+                    ),
+                )
+            )
+        except Exception:
+            logger.warning("Context model unavailable; scoring without it", exc_info=True)
 
-    try:
-        if context_indices:
-            context_scores = ml_context.batch_token_surprisal(
+    scores = [
+        fusion.fused_error_score(
+            w["conf"], rule_flags[i], nlp_flags[i], surprisal.get(i, 0.0)
+        )
+        for i, w in enumerate(words)
+    ]
+
+    # Collect all contextual suggestions in batches, one model pass per batch
+    # rather than one per flagged token.
+    suggestion_indices = [i for i in context_indices if scores[i] >= fusion.REVIEW_THRESHOLD]
+    contextual_candidates = {}
+    if suggestion_indices:
+        try:
+            contextual_candidates = ml_context.batch_top_k_predictions(
                 tokens,
-                _indices=context_indices,
+                suggestion_indices,
                 language_codes=normalized_languages,
             )
-            surprisal_by_index = dict(zip(context_indices, context_scores))
-    except Exception:
-        # ML is best-effort. The rest of the OCR/error-detection
-        # pipeline must continue working if model weights are
-        # unavailable or inference fails.
-        surprisal_by_index = {}
-
-    # Collect all contextual suggestions in batches before building the
-    # result rows.  This avoids one BERT forward pass per flagged token.
-    suggestion_indices = []
-    for i, word in enumerate(words):
-        if not document_context.should_run_context_model(word, normalized_doc_type):
-            continue
-        rule_flag = document_context.field_rule_flag(
-            word["text"], word.get("field_label"), normalized_doc_type
-        )
-        nlp_flag = (
-            nlp_check.nlp_flag(word["text"], languages=normalized_languages)
-            if document_context.should_run_dictionary_check(word.get("field_label"))
-            else False
-        )
-        score = fusion.fused_error_score(
-            word["conf"],
-            rule_flag,
-            nlp_flag,
-            surprisal_by_index.get(i, 0.0),
-        )
-        if score >= SUGGESTION_THRESHOLD and not word["is_label_token"]:
-            suggestion_indices.append(i)
-
-    try:
-        contextual_candidates = ml_context.batch_top_k_predictions(
-            tokens,
-            suggestion_indices,
-            language_codes=normalized_languages,
-        )
-    except Exception:
-        contextual_candidates = {}
+        except Exception:
+            logger.warning("Context suggestions unavailable", exc_info=True)
 
     # Optional, off by default: one batched GPT call for the same flagged
     # free-text tokens.  Returns {} when disabled or on any failure.
@@ -112,73 +112,55 @@ def process_document(
         language_codes=normalized_languages,
     )
 
-    field_results = []
-
-    for i, w in enumerate(words):
-        token = w["text"]
-
-        r_flag = document_context.field_rule_flag(
-            token,
-            w.get("field_label"),
-            normalized_doc_type,
+    def suggestions_for(i: int) -> list[str]:
+        if scores[i] < fusion.REVIEW_THRESHOLD or words[i]["is_label_token"]:
+            return []
+        if i in rule_suggestions:
+            return rule_suggestions[i]
+        kind = document_context.field_kind(words[i]["field_label"], normalized_doc_type)
+        if kind in document_context.STRUCTURED_KINDS:
+            return []
+        if kind == "name" and not rule_flags[i]:
+            # Dictionary and BERT guesses for a personal name are just other
+            # words; only GPT (if enabled) has anything useful to offer.
+            return llm_candidates.get(i) or []
+        return correction.suggest_corrections(
+            tokens,
+            i,
+            # The batch call above already made the best-effort ML attempt.
+            # An empty list stops correction retrying one call per token.
+            contextual_candidates=contextual_candidates.get(i, []),
+            language_codes=normalized_languages,
+            llm_candidates=llm_candidates.get(i),
         )
 
-        n_flag = (
-            nlp_check.nlp_flag(token, languages=normalized_languages)
-            if document_context.should_run_dictionary_check(w.get("field_label"))
-            else False
-        )
-
-        surprisal = surprisal_by_index.get(i, 0.0)
-
-        score = fusion.fused_error_score(
-            w["conf"],
-            r_flag,
-            n_flag,
-            surprisal,
-        )
-
-        suggestions = []
-
-        if (
-            score >= SUGGESTION_THRESHOLD
-            and not w["is_label_token"]
-        ):
-            suggestions = correction.suggest_corrections(
-                tokens,
-                i,
-                # The batch call above already made the best-effort ML
-                # attempt.  Pass an empty list on failure so correction does
-                # not retry one model call per flagged token.
-                contextual_candidates=contextual_candidates.get(i, []),
-                language_codes=normalized_languages,
-                llm_candidates=llm_candidates.get(i),
-            )
-
-        field_results.append(
-            {
-                "token": token,
-                "index": i,
-                "ocr_confidence": w["conf"],
-                "rule_flag": r_flag,
-                "nlp_flag": n_flag,
-                "ml_surprisal": surprisal,
-                "fused_error_score": score,
-                "suggestions": suggestions,
-                "left": w["left"],
-                "top": w["top"],
-                "width": w["width"],
-                "height": w["height"],
-                "field_label": w["field_label"],
-                "is_label_token": w["is_label_token"],
-            }
-        )
+    fields = [
+        {
+            "token": w["text"],
+            "index": i,
+            "line_index": lines[i],
+            "ocr_confidence": w["conf"],
+            "rule_flag": rule_flags[i],
+            "nlp_flag": nlp_flags[i],
+            "ml_surprisal": surprisal.get(i, 0.0),
+            "fused_error_score": scores[i],
+            "suggestions": suggestions_for(i),
+            "left": w["left"],
+            "top": w["top"],
+            "width": w["width"],
+            "height": w["height"],
+            "field_label": w["field_label"],
+            "is_label_token": w["is_label_token"],
+        }
+        for i, w in enumerate(words)
+    ]
 
     return {
-        "raw_text": ocr_result["text"],
+        "raw_text": join_lines(tokens, lines),
         "doc_type": normalized_doc_type,
         "ocr_languages": "+".join(normalized_languages),
-        "fields": field_results,
+        "fields": fields,
         "image_width": image_width,
         "image_height": image_height,
+        "deskew_angle": deskew_angle,
     }

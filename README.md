@@ -23,8 +23,11 @@ Context-Aware Detection
 (Field Schema + Rules + NLP + ML)
         │
         ▼
-Human Review
+Reviewer Corrects
 (Spell Check + Context AI)
+        │
+        ▼
+Admin Approves or Requests Changes
         │
         ▼
 Secure Storage
@@ -172,25 +175,36 @@ npm run dev
 
 ---
 
-# Authentication
+# Accounts and Approval Workflow
 
-Create a new user using the Register page or the API.
+| Role | Can do |
+|------|--------|
+| uploader | Upload documents and follow their own |
+| reviewer | Correct any document and send it for approval |
+| admin | Check the changes, approve or return a document, manage user roles |
+
+Every new account is an uploader. Create the first admin from the server, after
+registering that email in the app:
 
 ```bash
-curl -X POST http://localhost:8000/auth/register \
--H "Content-Type: application/json" \
--d '{
-"email":"reviewer@example.gov",
-"password":"changeme",
-"role":"reviewer"
-}'
+docker compose exec backend python -m app.manage set-role you@example.com admin
 ```
 
-Available roles:
+After that, admins change roles on the **Users** page.
 
-- uploader
-- reviewer
-- admin
+```text
+needs_review ──submit──> pending_approval ──approve──> approved (locked)
+                             │        ▲
+                      request changes │ submit
+                             ▼        │
+                          changes_requested
+```
+
+- A reviewer must decide every flagged word before submitting.
+- Requesting changes needs a comment, which the reviewer sees.
+- Nobody can approve a document they corrected or submitted themselves.
+- Approved documents are read-only. Until then, downloads are named `DRAFT`.
+- Every step is written to the audit trail with the user and time.
 
 ---
 
@@ -200,10 +214,17 @@ Available roles:
 |-----------|--------|-------------|
 | `/auth/register` | POST | Register a new user |
 | `/auth/login` | POST | User login |
+| `/auth/me` | GET | The signed-in user |
+| `/auth/users` | GET | List users (admin) |
+| `/auth/users/{id}/role` | PATCH | Change a user's role (admin) |
+| `/documents` | GET | List documents, optionally by `status` |
 | `/documents/upload` | POST | Upload a document image with `doc_type` and `ocr_languages` (for example `eng`, `hin`, or `eng+hin`) |
 | `/documents/{id}/status` | GET | Check processing status |
 | `/documents/{id}/result` | GET | OCR results and suggestions |
-| `/documents/{id}/correct` | POST | Submit corrections |
+| `/documents/{id}/correct` | POST | Save corrections (reviewer) |
+| `/documents/{id}/submit` | POST | Send for approval (reviewer) |
+| `/documents/{id}/approve` | POST | Approve (admin) |
+| `/documents/{id}/request-changes` | POST | Return with a comment (admin) |
 | `/documents/{id}/download/image` | GET | Download the layout-preserving corrected PNG |
 | `/documents/{id}/download/text` | GET | Download reviewed text as UTF-8 plain text |
 | `/documents/{id}/audit` | GET | View audit logs |
@@ -216,11 +237,14 @@ Each OCR token is evaluated using three independent methods.
 
 ### 1. Rule-Based Validation
 
-- Aadhaar format validation
-- PAN validation
-- Date validation
-- PIN code validation
+- Aadhaar: 12 digits plus the Verhoeff check digit
+- PAN and Indian passport number layout
+- Real calendar dates, and birth dates not in the future
+- PIN code and gender values
 - Character confusion detection
+
+A value is checked as a whole even when OCR splits it into several words. A rule
+failure always sends the word to review, however confidently it was read.
 
 Examples:
 
@@ -274,7 +298,7 @@ Suggested corrections are generated using:
 
 Corrections are **never applied automatically**.
 
-A reviewer must approve or reject every suggestion.
+A reviewer decides on every flagged word, and an admin approves the result.
 
 ---
 
@@ -309,6 +333,16 @@ The application includes:
 - Secure upload workflow
 
 For production deployments, HTTPS/TLS should be enabled using a reverse proxy such as Nginx or Caddy.
+
+---
+
+# Running the Tests
+
+With the app running (the tests use their own `ocr_gov_test` database):
+
+```bash
+docker compose exec backend python -m pytest -q
+```
 
 ---
 

@@ -81,7 +81,7 @@ def test_pipeline_uses_batch_inference():
     with patch.object(
         pipeline.preprocessing,
         "preprocess_image",
-        return_value=fake_image,
+        return_value=(fake_image, 0.0),
     ), patch.object(
         pipeline.ocr_service,
         "run_ocr",

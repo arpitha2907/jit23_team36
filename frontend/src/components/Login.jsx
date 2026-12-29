@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { login, register } from '../api'
+import { errorText, login, register } from '../api'
 import { AlertIcon, ShieldCheckIcon } from './Icons'
 
 const MODES = [
@@ -10,7 +10,6 @@ const MODES = [
 export default function Login({ onLoggedIn }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [role, setRole] = useState('reviewer')
   const [mode, setMode] = useState('login') // 'login' | 'register'
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -24,13 +23,13 @@ export default function Login({ onLoggedIn }) {
     setBusy(true)
     try {
       if (isRegister) {
-        await register(email, password, role)
+        await register(email, password)
       }
       const { access_token: accessToken } = await login(email, password)
       localStorage.setItem('token', accessToken)
       onLoggedIn()
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Authentication failed. Check your credentials.')
+      setError(errorText(err, 'Authentication failed. Check your credentials.'))
     } finally {
       setBusy(false)
     }
@@ -57,7 +56,7 @@ export default function Login({ onLoggedIn }) {
             <h1 id="auth-heading" style={{ fontSize: '1.35rem' }}>
               {isRegister ? 'Create an account' : 'Sign in'}
             </h1>
-            <p className="text-sm muted">Authorized reviewers only.</p>
+            <p className="text-sm muted">Upload, review and approve digitized records.</p>
           </div>
         </div>
 
@@ -119,36 +118,20 @@ export default function Login({ onLoggedIn }) {
                 type="password"
                 autoComplete={isRegister ? 'new-password' : 'current-password'}
                 placeholder="••••••••"
+                minLength={isRegister ? 8 : undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 aria-invalid={error ? 'true' : undefined}
                 aria-describedby={error ? 'auth-error' : undefined}
                 required
               />
-            </div>
-
-            {isRegister && (
-              <div className="field">
-                <label className="field__label" htmlFor="auth-role">
-                  Account role
-                </label>
-                <select
-                  id="auth-role"
-                  className="select"
-                  value={role}
-                  onChange={(e) => setRole(e.target.value)}
-                  aria-describedby="auth-role-hint"
-                >
-                  <option value="reviewer">Reviewer</option>
-                  <option value="admin">Admin</option>
-                  <option value="uploader">Uploader</option>
-                </select>
-                <p id="auth-role-hint" className="field__hint">
-                  Reviewers and admins can approve or reject corrections. Uploaders can only upload
-                  documents and view results.
+              {isRegister && (
+                <p className="field__hint">
+                  At least 8 characters. New accounts can upload documents; an admin can make you a
+                  reviewer or admin.
                 </p>
-              </div>
-            )}
+              )}
+            </div>
 
             <button type="submit" className="btn btn--primary btn--block" disabled={busy}>
               {busy && <span className="spinner" aria-hidden="true" />}

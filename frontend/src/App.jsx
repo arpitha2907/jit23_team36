@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
-import { setUnauthorizedHandler } from './api'
+import { errorText, getMe, setUnauthorizedHandler } from './api'
+import DocumentList from './components/DocumentList'
+import DocumentView from './components/DocumentView'
 import Login from './components/Login'
-import Results from './components/Results'
 import Upload from './components/Upload'
+import Users from './components/Users'
 import { LogoutIcon, MoonIcon, ShieldCheckIcon, SunIcon } from './components/Icons'
 import useTheme from './useTheme'
 
@@ -25,13 +27,20 @@ function ThemeToggle({ theme, onToggle }) {
 
 export default function App() {
   const [loggedIn, setLoggedIn] = useState(!!localStorage.getItem('token'))
-  const [result, setResult] = useState(null)
+  const [me, setMe] = useState(null)
+  const [meError, setMeError] = useState('')
+  const [page, setPage] = useState('documents') // 'documents' | 'upload' | 'users'
+  const [documentId, setDocumentId] = useState(null)
+  const [hasUnsaved, setHasUnsaved] = useState(false)
   const { theme, toggleTheme } = useTheme()
 
   function handleLogout() {
     localStorage.removeItem('token')
     setLoggedIn(false)
-    setResult(null)
+    setMe(null)
+    setPage('documents')
+    setDocumentId(null)
+    setHasUnsaved(false)
   }
 
   // An expired/invalid token surfaces as a 401 from any API call; route
@@ -40,6 +49,44 @@ export default function App() {
     setUnauthorizedHandler(handleLogout)
     return () => setUnauthorizedHandler(null)
   }, [])
+
+  // The role decides which pages exist, so nothing renders until it's known.
+  useEffect(() => {
+    if (!loggedIn) return
+    let current = true
+    setMeError('')
+    getMe()
+      .then((user) => current && setMe(user))
+      .catch((err) => current && setMeError(errorText(err)))
+    return () => {
+      current = false
+    }
+  }, [loggedIn])
+
+  // Closing the tab with unsaved corrections asks first, as leaving the page does.
+  useEffect(() => {
+    if (!hasUnsaved) return
+    const warn = (e) => e.preventDefault()
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [hasUnsaved])
+
+  function canLeave() {
+    return !hasUnsaved || window.confirm('Leave without saving your corrections?')
+  }
+
+  function goTo(nextPage, nextDocumentId = null) {
+    if (!canLeave()) return
+    setHasUnsaved(false)
+    setPage(nextPage)
+    setDocumentId(nextDocumentId)
+  }
+
+  const pages = [
+    { id: 'documents', label: 'Documents' },
+    { id: 'upload', label: 'Upload' },
+    ...(me?.role === 'admin' ? [{ id: 'users', label: 'Users' }] : []),
+  ]
 
   return (
     <>
@@ -62,10 +109,21 @@ export default function App() {
           <div className="header-actions">
             <ThemeToggle theme={theme} onToggle={toggleTheme} />
             {loggedIn && (
-              <button type="button" className="btn btn--sm" onClick={handleLogout}>
-                <LogoutIcon width={16} height={16} />
-                Log out
-              </button>
+              <>
+                {me && (
+                  <span className="account text-sm">
+                    {me.email} <span className="badge badge--brand">{me.role}</span>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => canLeave() && handleLogout()}
+                >
+                  <LogoutIcon width={16} height={16} />
+                  Log out
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -78,34 +136,35 @@ export default function App() {
       >
         {!loggedIn ? (
           <Login onLoggedIn={() => setLoggedIn(true)} />
+        ) : !me ? (
+          <p role="status">{meError || 'Loading…'}</p>
         ) : (
           <>
-            <div className="workspace-hero">
-              <div className="workspace-hero__copy">
-                <span className="workspace-hero__eyebrow">Secure review workspace</span>
-                <h1>Turn scanned documents into trusted records.</h1>
-                <p>
-                  Upload a government document, inspect the context-aware findings, and approve
-                  every correction before it becomes part of the final record.
-                </p>
-              </div>
-              <div className="workspace-hero__steps" aria-label="Review workflow">
-                <span className="workspace-step is-active">
-                  <strong>01</strong>
-                  Upload
-                </span>
-                <span className="workspace-step">
-                  <strong>02</strong>
-                  Review
-                </span>
-                <span className="workspace-step">
-                  <strong>03</strong>
-                  Export
-                </span>
-              </div>
-            </div>
-            <Upload onResult={setResult} />
-            <Results result={result} onResult={setResult} />
+            <nav className="page-nav" aria-label="Pages">
+              {pages.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="page-nav__item"
+                  aria-current={page === p.id ? 'page' : undefined}
+                  onClick={() => goTo(p.id)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </nav>
+            {page === 'upload' && <Upload onProcessed={(id) => goTo('documents', id)} />}
+            {page === 'users' && me.role === 'admin' && <Users me={me} />}
+            {page === 'documents' &&
+              (documentId ? (
+                <DocumentView
+                  documentId={documentId}
+                  onBack={() => goTo('documents')}
+                  onUnsavedChange={setHasUnsaved}
+                />
+              ) : (
+                <DocumentList role={me.role} onOpen={(id) => goTo('documents', id)} />
+              ))}
           </>
         )}
       </main>

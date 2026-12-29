@@ -22,6 +22,15 @@ _attempted_load = False
 _HEURISTIC_WEIGHTS = (0.35, 0.25, 0.15, 0.25)  # norm_conf, rule, nlp, norm_surprisal
 
 
+# A value that breaks its field's format is wrong however clearly it was
+# read, so a rule failure alone must clear the 0.4 review threshold. Without
+# this floor its 0.25 weight left confidently-read bad IDs and dates unflagged.
+RULE_FAILURE_FLOOR = 0.7
+
+# Scores at or above this need a reviewer's decision.
+REVIEW_THRESHOLD = 0.4
+
+
 def _load_model():
     global _model, _attempted_load
     if not _attempted_load:
@@ -57,7 +66,10 @@ def fused_error_score(
     features = build_feature_vector(ocr_conf, rule_flag, nlp_flag, ml_surprisal)
     model = _load_model()
     if model is not None:
-        proba = model.predict_proba([features])[0][1]
-        return float(proba)
-    score = sum(w * f for w, f in zip(_HEURISTIC_WEIGHTS, features))
-    return float(min(max(score, 0.0), 1.0))
+        score = float(model.predict_proba([features])[0][1])
+    else:
+        score = float(sum(w * f for w, f in zip(_HEURISTIC_WEIGHTS, features)))
+    score = min(max(score, 0.0), 1.0)
+    if rule_flag:
+        score = RULE_FAILURE_FLOOR + (1 - RULE_FAILURE_FLOOR) * score
+    return score
