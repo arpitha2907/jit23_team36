@@ -5,7 +5,10 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from app.services.render_preview import _FONT_REGULAR as _FONT, render_layout_image
+from app.services import render_preview
+from app.services.render_preview import render_layout_image
+
+_FONT = render_preview._LATIN_FONTS[False]
 
 
 def test_layout_preview_preserves_requested_dimensions_and_png_format():
@@ -59,7 +62,7 @@ def _crop(out, left, top, right, bottom):
     return out[top:bottom, left:right]
 
 
-needs_font = pytest.mark.skipif(not os.path.exists(_FONT), reason="DejaVu font not installed")
+needs_font = pytest.mark.skipif(not os.path.exists(_FONT), reason="fonts not installed")
 
 
 @needs_font
@@ -78,7 +81,9 @@ def test_correction_uses_original_ink_color_and_erases_old_word():
 
     # The "g" descender has no counterpart in "issued": it must be erased
     # back to flat paper, not left as a stale stroke, a block or speckle.
-    assert np.abs(_crop(out, left, bottom - 4, right, bottom) - paper).max() < 10
+    # (The underline that marks a correction may cross there.)
+    tail = _crop(out, left, bottom - 4, right, bottom)
+    assert np.abs(tail[~_marks(tail)] - paper).max() < 10
 
 
 @needs_font
@@ -86,8 +91,7 @@ def test_correction_keeps_original_letter_height():
     base, (box,) = _scan_with_words("Ramesh")
     out = _render(base, box, "Rakesh")
 
-    rows = np.where((out.sum(axis=2) < 400).any(axis=1))[0]
-    assert abs((rows.max() - rows.min() + 1) - box["height"]) <= 3
+    assert abs(_ink_rows(out) - box["height"]) <= 3
 
 
 @needs_font
@@ -120,3 +124,50 @@ def test_neighboring_words_are_kept_and_not_mistaken_for_grain():
     tail_left = sharma["left"] + sharma["width"] // 2
     tail = _crop(out, tail_left, sharma["top"], sharma["left"] + sharma["width"], sharma["top"] + sharma["height"])
     assert np.abs(tail - paper).max() < 10
+
+
+def _marks(out):
+    """Pixels of the underline that marks a correction."""
+    return (np.abs(out - render_preview._MARK_COLOR) <= 2).all(axis=2)
+
+
+def _ink_rows(out):
+    ink = (out.sum(axis=2) < 400) & ~_marks(out)
+    rows = np.where(ink.any(axis=1))[0]
+    return rows.max() - rows.min() + 1
+
+
+@needs_font
+def test_longer_word_uses_the_blank_space_after_it_at_full_size():
+    base, (box,) = _scan_with_words("Pune")
+    out = _render(base, {**box, "old_text": "Pune"}, "Dharwad")
+    assert abs(_ink_rows(out) - box["height"]) <= 4
+
+
+@needs_font
+def test_longer_word_never_covers_the_next_one():
+    base, (first, second) = _scan_with_words("Pune Nagar")
+    original = np.array(Image.open(io.BytesIO(base)).convert("RGB")).astype(int)
+    out = _render(base, first, "Thiruvananthapuram")
+    area = (second["left"] - 2, 0, 400, 80)
+    assert np.array_equal(_crop(out, *area), _crop(original, *area))
+
+
+@needs_font
+def test_corrections_are_marked():
+    base, (box,) = _scan_with_words("Ramesh")
+    assert _marks(_render(base, box, "Rakesh")).sum() > box["width"] * 0.7
+    untouched = render_layout_image(400, 80, [], base_image_bytes=base)
+    assert not _marks(np.array(Image.open(io.BytesIO(untouched))).astype(int)).any()
+
+
+@needs_font
+@pytest.mark.parametrize(
+    "word", ["నందిగామ", "राम", "রাম", "ਰਾਮ", "રામ", "ରାମ", "ராமன்", "ರಾಮ", "രാമൻ", "رام"]
+)
+def test_every_supported_script_has_a_font(word):
+    family, _ = render_preview._script_font(word)
+    assert family
+    font = ImageFont.truetype(f"{render_preview._NOTO}{family}-Regular.ttf", 40)
+    missing = bytes(font.getmask("\U000F0000"))
+    assert all(bytes(font.getmask(ch)) != missing for ch in word)

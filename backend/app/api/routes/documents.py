@@ -419,6 +419,7 @@ def _render(doc: models.Document, corrected: bool = True) -> bytes:
     words = [
         {
             "text": f.accepted_correction,
+            "old_text": f.token,
             "left": f.left,
             "top": f.top,
             "width": f.width,
