@@ -27,14 +27,59 @@ def test_blank_page_is_left_alone():
     assert preprocessing.estimate_skew(np.full((500, 400), 255, np.uint8)) == 0.0
 
 
-def test_original_is_straightened_like_the_ocr_image(tmp_path):
-    path = str(tmp_path / "tilted.png")
-    cv2.imwrite(path, _page(4))
-    processed, angle = preprocessing.preprocess_image(path)
+def _photo(background=(60, 90, 130)) -> tuple[np.ndarray, np.ndarray]:
+    """A page photographed at an angle on a desk, and its true corners."""
+    photo = np.full((1500, 2000, 3), background, np.uint8)
+    corners = np.float32([[350, 260], [1650, 330], [1580, 1220], [300, 1130]])
+    source = np.float32([[0, 0], [1200, 0], [1200, 800], [0, 800]])
+    matrix = cv2.getPerspectiveTransform(source, corners)
+    page = cv2.cvtColor(_page(), cv2.COLOR_GRAY2BGR)
+    mask = cv2.warpPerspective(np.full((800, 1200), 255, np.uint8), matrix, (2000, 1500))
+    photo[mask > 127] = cv2.warpPerspective(page, matrix, (2000, 1500))[mask > 127]
+    return photo, corners
+
+
+def test_document_is_found_in_a_photo():
+    photo, corners = _photo()
+    found = preprocessing.find_document(photo)
+    assert found is not None
+    assert np.abs(found - corners).max() < 20
+
+
+def test_scan_is_not_cropped():
+    page = cv2.cvtColor(_page(), cv2.COLOR_GRAY2BGR)
+    assert preprocessing.find_document(page) is None
+
+
+@pytest.mark.parametrize("fill", [(255, 255, 255), (250, 250, 250)])
+def test_box_printed_on_a_page_is_not_mistaken_for_the_document(fill):
+    page = np.full((1400, 1000, 3), 255, np.uint8)
+    cv2.putText(page, "Keep this heading", (80, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.5, 0, 3)
+    cv2.rectangle(page, (80, 300), (920, 1000), fill, -1)
+    cv2.rectangle(page, (80, 300), (920, 1000), (0, 0, 0), 4)
+    assert preprocessing.find_document(page) is None
+
+
+def test_small_pages_are_enlarged_and_large_ones_shrunk(tmp_path):
+    for width in (700, 5000):
+        path = str(tmp_path / f"{width}.png")
+        cv2.imwrite(path, cv2.resize(_page(), (width, width * 2 // 3)))
+        page = preprocessing.preprocess_image(path)
+        assert 1800 <= page.image.shape[1] <= 2600
+
+
+@pytest.mark.parametrize("kind", ["tilted scan", "photo"])
+def test_original_matches_the_page_ocr_saw(tmp_path, kind):
+    path = str(tmp_path / "in.png")
+    cv2.imwrite(path, _page(4) if kind == "tilted scan" else _photo()[0])
+    page = preprocessing.preprocess_image(path)
+    assert page.cropped == (kind == "photo")
+    height, width = page.image.shape
     with open(path, "rb") as f:
-        straight = preprocessing.straighten_original(f.read(), angle)
+        straight = preprocessing.straighten_original(f.read(), page.matrix, (width, height))
     image = cv2.imdecode(np.frombuffer(straight, np.uint8), cv2.IMREAD_GRAYSCALE)
-    assert image.shape == processed.shape
+    assert image.shape == page.image.shape
     # Nearly all OCR ink must sit on ink in the image corrections are drawn on.
-    ink = processed[50:-50, 50:-50] == 0
-    assert (image[50:-50, 50:-50][ink] < 200).mean() > 0.95
+    ink = page.image[50:-50, 50:-50] < 90
+    assert ink.sum() > 1000
+    assert (image[50:-50, 50:-50][ink] < 170).mean() > 0.95

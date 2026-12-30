@@ -1,4 +1,12 @@
-"""OpenCV-based image preprocessing to maximize downstream OCR accuracy."""
+"""OpenCV-based image preprocessing to maximize downstream OCR accuracy.
+
+A phone photo is cropped to the document and flattened, a scan is only
+levelled; small text is enlarged and shadows are evened out. All geometry is
+one 3x3 matrix, saved with the document, because OCR word boxes are relative
+to the resulting page.
+"""
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
 
@@ -9,6 +17,26 @@ _MAX_SKEW = 15.0
 _MIN_SKEW = 0.3
 _MIN_SKEW_GAIN = 1.1
 _MIN_CONTRAST = 30
+
+# Tesseract misreads small print, so pages are enlarged to about this width.
+# Larger pages are shrunk: more pixels only make them slower.
+_MIN_PAGE_WIDTH = 1800
+_MAX_PAGE_WIDTH = 2600
+_MAX_ENLARGEMENT = 3.0
+
+_EDGE_WORK_SIZE = 800
+_MIN_DOCUMENT_AREA = 0.12  # of the photo
+_MAX_DOCUMENT_AREA = 0.92  # more than this is a scan of the page itself
+# Colour distance (CIELAB) between the document and what surrounds it. A box
+# printed on a page has the same paper on both sides and must not be cropped.
+_MIN_SURROUND_CONTRAST = 14
+
+
+@dataclass
+class Page:
+    image: np.ndarray  # grayscale, ready for OCR
+    matrix: list[list[float]]  # original photo -> this page
+    cropped: bool  # True if surroundings were cut away
 
 
 def load_image(path: str) -> np.ndarray:
@@ -22,20 +50,31 @@ def to_grayscale(img: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
 
+def even_lighting(gray: np.ndarray) -> np.ndarray:
+    """Divide by the paper's local brightness, so shadows and tinted paper
+    become uniform white while faint print keeps its shape (which hard
+    black-and-white thresholding destroys)."""
+    small = cv2.resize(gray, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    paper = cv2.medianBlur(cv2.dilate(small, np.ones((7, 7), np.uint8)), 21)
+    paper = cv2.resize(paper, gray.shape[::-1], interpolation=cv2.INTER_LINEAR)
+    return cv2.divide(gray, np.maximum(paper, 1), scale=255)
+
+
 def denoise(gray: np.ndarray) -> np.ndarray:
-    return cv2.fastNlMeansDenoising(gray, h=10)
+    return cv2.fastNlMeansDenoising(gray, h=7)
 
 
-def enhance_contrast(gray: np.ndarray) -> np.ndarray:
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    return clahe.apply(gray)
+def _rotation(width: int, height: int, angle: float) -> np.ndarray:
+    return np.vstack([cv2.getRotationMatrix2D((width // 2, height // 2), angle, 1.0), [0, 0, 1]])
 
 
-def _rotate(img: np.ndarray, angle: float) -> np.ndarray:
-    (h, w) = img.shape[:2]
-    matrix = cv2.getRotationMatrix2D((w // 2, h // 2), angle, 1.0)
-    return cv2.warpAffine(
-        img, matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+def _warp(img: np.ndarray, matrix, size: tuple[int, int]) -> np.ndarray:
+    return cv2.warpPerspective(
+        img,
+        np.asarray(matrix, np.float64),
+        size,
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REPLICATE,
     )
 
 
@@ -67,35 +106,118 @@ def estimate_skew(gray: np.ndarray) -> float:
     return round(best, 2)
 
 
-def binarize(gray: np.ndarray) -> np.ndarray:
-    return cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 11
-    )
+def _stands_out(lab: np.ndarray, corners: np.ndarray) -> bool:
+    """True if the paper just inside the outline differs from what is just
+    outside it, on all four sides."""
+    center = corners.mean(axis=0)
+    height, width = lab.shape[:2]
+    for start, end in zip(corners, np.roll(corners, -1, axis=0)):
+        points = start + (end - start) * np.linspace(0.1, 0.9, 40)[:, None]
+        sides = []
+        for reach in (0.95, 1.05):
+            spots = np.round(center + (points - center) * reach).astype(int)
+            inside_photo = (spots >= 0).all(axis=1) & (spots < [width, height]).all(axis=1)
+            if inside_photo.sum() < 10:
+                return False
+            spots = spots[inside_photo]
+            sides.append(np.median(lab[spots[:, 1], spots[:, 0]], axis=0))
+        if np.linalg.norm(sides[0] - sides[1]) < _MIN_SURROUND_CONTRAST:
+            return False
+    return True
 
 
-def preprocess_image(path: str) -> tuple[np.ndarray, float]:
-    """Full pipeline: grayscale -> denoise -> contrast -> deskew -> binarize.
-    Also returns the deskew rotation, since OCR word boxes are relative to
-    the straightened page."""
+def find_document(img: np.ndarray) -> np.ndarray | None:
+    """Corners (top-left first, clockwise) of the card or sheet in a photo, or
+    None when the image already is the page or no clear outline exists."""
+    scale = min(1.0, _EDGE_WORK_SIZE / max(img.shape[:2]))
+    small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), 2)
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)
+    saturation = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[:, :, 1]
+
+    kernel = np.ones((9, 9), np.uint8)
+    masks = []
+    for channel in (*cv2.split(lab), saturation):
+        _, mask = cv2.threshold(channel, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        for side in (mask, 255 - mask):
+            closed = cv2.morphologyEx(side, cv2.MORPH_CLOSE, kernel)
+            masks.append(cv2.morphologyEx(closed, cv2.MORPH_OPEN, kernel))
+
+    photo_area = small.shape[0] * small.shape[1]
+    best_area, best = 0.0, None
+    for mask in masks:
+        contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            hull = cv2.convexHull(contour)
+            area = cv2.contourArea(hull)
+            if not _MIN_DOCUMENT_AREA * photo_area < area < _MAX_DOCUMENT_AREA * photo_area:
+                continue
+            if area <= best_area or cv2.contourArea(contour) < 0.85 * area:
+                continue
+            quad = cv2.approxPolyDP(hull, 0.03 * cv2.arcLength(hull, True), True)
+            box_area = cv2.contourArea(cv2.boxPoints(cv2.minAreaRect(hull)))
+            if len(quad) != 4 or cv2.contourArea(quad) < 0.93 * area or area < 0.8 * box_area:
+                continue
+            corners = quad.reshape(4, 2).astype(np.float32)
+            if _stands_out(lab.astype(np.float32), corners):
+                best_area, best = area, corners
+    if best is None:
+        return None
+    around = best - best.mean(axis=0)
+    best = best[np.argsort(np.arctan2(around[:, 1], around[:, 0]))]
+    return np.roll(best, -int(np.argmin(best.sum(axis=1))), axis=0) / scale
+
+
+def _page_scale(width: float) -> float:
+    if width > _MAX_PAGE_WIDTH:
+        return _MAX_PAGE_WIDTH / width
+    return min(max(1.0, _MIN_PAGE_WIDTH / width), _MAX_ENLARGEMENT)
+
+
+def preprocess_image(path: str) -> Page:
+    """Find the document, flatten and enlarge it, level it, clean it up."""
     img = load_image(path)
+    corners = find_document(img)
+    if corners is None:
+        height, width = img.shape[:2]
+        scale = _page_scale(width)
+        size = (round(width * scale), round(height * scale))
+        matrix = np.diag([size[0] / width, size[1] / height, 1.0])
+    else:
+        top_left, top_right, bottom_right, bottom_left = corners
+        width = max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left))
+        height = max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right))
+        scale = _page_scale(width)
+        size = (round(width * scale), round(height * scale))
+        w, h = size
+        matrix = cv2.getPerspectiveTransform(
+            corners.astype(np.float32), np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+        )
+
     gray = to_grayscale(img)
-    gray = denoise(gray)
-    gray = enhance_contrast(gray)
-    angle = estimate_skew(gray)
+    angle = estimate_skew(even_lighting(_warp(gray, matrix, size)))
     if angle:
-        gray = _rotate(gray, angle)
-    return binarize(gray), angle
+        matrix = _rotation(*size, angle) @ matrix
+    page = denoise(even_lighting(_warp(gray, matrix, size)))
+    return Page(page, matrix.tolist(), corners is not None)
 
 
-def straighten_original(image_bytes: bytes, angle: float | None) -> bytes:
-    """The original scan in the same orientation OCR saw (EXIF rotation and
-    deskew applied), so word boxes line up when drawn over it."""
+def straighten_original(
+    image_bytes: bytes, matrix: list[list[float]] | None, size: tuple[int, int]
+) -> bytes:
+    """The original photo in the geometry OCR saw, so word boxes line up when
+    drawn over it. Without a matrix, only the camera's rotation is applied."""
     img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("Could not decode stored image")
-    if angle:
-        img = _rotate(img, angle)
+    if matrix is not None:
+        img = _warp(img, matrix, size)
     ok, encoded = cv2.imencode(".png", img)
     if not ok:
         raise ValueError("Could not encode image")
     return encoded.tobytes()
+
+
+def rotation_matrix(width: int, height: int, angle: float) -> list[list[float]]:
+    """For documents processed when only a deskew angle was stored."""
+    return _rotation(width, height, angle).tolist()

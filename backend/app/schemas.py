@@ -107,7 +107,7 @@ class DocumentResult(BaseModel):
     review_note: Optional[str] = None
     decided_by_email: Optional[str] = None
     decided_at: Optional[datetime] = None
-    admin_comment: Optional[str] = None
+    approver_comment: Optional[str] = None
     # What the signed-in user may do to this document right now:
     # "correct", "submit", "approve", "request_changes".
     allowed_actions: List[str]
@@ -115,6 +115,7 @@ class DocumentResult(BaseModel):
     corrected_text: Optional[str] = None
     image_width: Optional[int] = None
     image_height: Optional[int] = None
+    cropped: bool = False
     fields: List[FieldResult]
 
 

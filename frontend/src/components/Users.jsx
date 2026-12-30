@@ -37,7 +37,7 @@ export default function Users({ me }) {
             Users
           </h1>
           <p className="text-sm muted">
-            Uploaders add documents, reviewers correct them, and admins approve the result.
+            Editors upload and correct their own documents. Approvers sign them off and manage users.
           </p>
         </div>
       </div>
@@ -79,9 +79,8 @@ export default function Users({ me }) {
                       disabled={u.id === me.id || savingId === u.id}
                       onChange={(e) => changeRole(u, e.target.value)}
                     >
-                      <option value="uploader">Uploader</option>
-                      <option value="reviewer">Reviewer</option>
-                      <option value="admin">Admin</option>
+                      <option value="editor">Editor</option>
+                      <option value="approver">Approver</option>
                     </select>
                   </td>
                 </tr>

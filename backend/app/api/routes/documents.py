@@ -11,7 +11,7 @@ from sqlalchemy import case, func
 from sqlalchemy.orm import Session, joinedload
 
 from app import schemas
-from app.api.deps import get_current_user, require_document_access
+from app.api.deps import get_current_user, require_document_access, require_role
 from app.core.config import settings
 from app.db import models
 from app.db.database import SessionLocal, get_db
@@ -108,7 +108,8 @@ def _run_pipeline_and_store(
             doc.status = models.DocumentStatus.needs_review
             doc.image_width = result["image_width"]
             doc.image_height = result["image_height"]
-            doc.deskew_angle = result["deskew_angle"]
+            doc.page_matrix = json.dumps(result["page_matrix"])
+            doc.cropped = result["cropped"]
             for f in result["fields"]:
                 db.add(
                     models.DocumentField(
@@ -141,7 +142,8 @@ def _run_pipeline_and_store(
             )
             db.commit()
         except Exception as exc:  # noqa: BLE001 - surface any pipeline failure to the audit log
-            logger.exception("Processing document %s failed", document_id)
+            # Only the error type: messages can quote text from the document.
+            logger.error("Processing document %s failed: %s", document_id, type(exc).__name__)
             db.rollback()  # the session is unusable if the failure was a DB error
             doc.status = models.DocumentStatus.failed
             db.add(
@@ -149,7 +151,7 @@ def _run_pipeline_and_store(
                     document_id=doc.id,
                     user_id=doc.owner_id,
                     action=models.AuditAction.process,
-                    detail=f"Pipeline failed: {exc}",
+                    detail=f"Pipeline failed ({type(exc).__name__})",
                 )
             )
             db.commit()
@@ -166,7 +168,7 @@ def upload_document(
     doc_type: schemas.DocumentType = Form(schemas.DocumentType.generic),
     ocr_languages: str = Form(settings.ocr_languages),
     db: Session = Depends(get_db),
-    user: models.User = Depends(get_current_user),
+    user: models.User = Depends(require_role(models.UserRole.editor)),
 ):
     doc_id = uuid.uuid4()
     raw_bytes = file.file.read(settings.max_upload_size_bytes + 1)
@@ -235,7 +237,7 @@ def list_documents(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    """Uploaders see their own documents; reviewers and admins see all."""
+    """Editors see their own documents; approvers see all."""
     _fail_abandoned(db)
     field = models.DocumentField
     counts = (
@@ -256,7 +258,7 @@ def list_documents(
             joinedload(models.Document.owner), joinedload(models.Document.submitted_by)
         )
     )
-    if user.role == models.UserRole.uploader:
+    if user.role == models.UserRole.editor:
         query = query.filter(models.Document.owner_id == user.id)
     if status is not None:
         query = query.filter(models.Document.status == status)
@@ -274,7 +276,7 @@ def list_documents(
             ocr_languages=doc.ocr_languages,
             status=doc.status,
             owner_email=doc.owner.email,
-            submitted_by_email=_email(doc.submitted_by),
+            submitted_by_email=_identity(doc.submitted_by, user),
             created_at=doc.created_at,
             updated_at=doc.updated_at,
             flagged_count=flagged or 0,
@@ -286,6 +288,14 @@ def list_documents(
 
 def _email(user: models.User | None) -> str | None:
     return user.email if user else None
+
+
+def _identity(user: models.User | None, viewer: models.User) -> str | None:
+    """Anyone can register as an editor, so they see that "Approver" handled
+    their document, but not whose account that is."""
+    if user is None or user.id == viewer.id or viewer.role == models.UserRole.approver:
+        return _email(user)
+    return user.role.value.capitalize()
 
 
 @router.get("/{document_id}/status")
@@ -320,7 +330,7 @@ def _result(doc: models.Document, user: models.User) -> dict:
             "suggestions": json.loads(f.suggestions) if f.suggestions else [],
             "accepted_correction": f.accepted_correction,
             "reviewed": f.reviewed,
-            "reviewed_by_email": _email(f.reviewed_by),
+            "reviewed_by_email": _identity(f.reviewed_by, user),
             "left": f.left,
             "top": f.top,
             "width": f.width,
@@ -337,17 +347,18 @@ def _result(doc: models.Document, user: models.User) -> dict:
         "status": doc.status,
         "original_filename": doc.original_filename,
         "owner_email": doc.owner.email,
-        "submitted_by_email": _email(doc.submitted_by),
+        "submitted_by_email": _identity(doc.submitted_by, user),
         "submitted_at": doc.submitted_at,
         "review_note": doc.review_note,
-        "decided_by_email": _email(doc.decided_by),
+        "decided_by_email": _identity(doc.decided_by, user),
         "decided_at": doc.decided_at,
-        "admin_comment": doc.admin_comment,
+        "approver_comment": doc.approver_comment,
         "allowed_actions": review_workflow.allowed_actions(doc, user),
         "raw_text": doc.raw_ocr_text,
         "corrected_text": doc.corrected_text,
         "image_width": doc.image_width,
         "image_height": doc.image_height,
+        "cropped": bool(doc.cropped),
         "fields": fields,
     }
 
@@ -359,9 +370,14 @@ def _render(doc: models.Document, corrected: bool = True) -> bytes:
         raise HTTPException(
             status_code=409, detail="Document hasn't finished processing yet"
         )
+    size = (doc.image_width, doc.image_height)
+    if doc.page_matrix:
+        matrix = json.loads(doc.page_matrix)
+    else:
+        matrix = preprocessing.rotation_matrix(*size, doc.deskew_angle or 0.0)
     try:
         base_image_bytes = preprocessing.straighten_original(
-            storage.load_decrypted_file(doc.encrypted_image_path), doc.deskew_angle
+            storage.load_decrypted_file(doc.encrypted_image_path), matrix, size
         )
     except Exception:
         # Corrections on a blank page would look like the real document.
@@ -389,7 +405,7 @@ def _render(doc: models.Document, corrected: bool = True) -> bytes:
 
 
 def _download_headers(doc: models.Document, extension: str) -> dict:
-    # Only an admin-approved document may look like a final one.
+    # Only an approved document may look like a final one.
     approved = doc.status == models.DocumentStatus.approved
     suffix = "approved" if approved else "DRAFT"
     filename = f"{_download_stem(doc.original_filename)}-{suffix}.{extension}"
@@ -405,11 +421,22 @@ def get_preview_image(
     return Response(content=_render(doc, corrected), media_type="image/png")
 
 
+@router.get("/{document_id}/original-image")
+def get_original_image(
+    doc: models.Document = Depends(require_document_access()),
+):
+    """The whole photo as uploaded, to check that cropping lost nothing."""
+    image = preprocessing.straighten_original(
+        storage.load_decrypted_file(doc.encrypted_image_path), None, (0, 0)
+    )
+    return Response(content=image, media_type="image/png")
+
+
 @router.get("/{document_id}/download/image")
 def download_preview_image(
     doc: models.Document = Depends(require_document_access()),
 ):
-    """Download the reviewer-edited document as a layout-preserving PNG."""
+    """Download the corrected document as a layout-preserving PNG."""
     return Response(
         content=_render(doc),
         media_type="image/png",
@@ -461,7 +488,7 @@ def submit_corrections(
     doc: models.Document = Depends(require_document_access()),
     user: models.User = Depends(get_current_user),
 ):
-    """Reviewer: save decisions. Can be repeated until submitted."""
+    """Editor: save decisions. Can be repeated until submitted."""
     return _change(db, doc, user, review_workflow.apply_corrections, payload.decisions)
 
 
@@ -472,7 +499,7 @@ def submit_for_approval(
     doc: models.Document = Depends(require_document_access()),
     user: models.User = Depends(get_current_user),
 ):
-    """Reviewer: hand the finished review to an admin."""
+    """Editor: hand the document to an approver."""
     return _change(db, doc, user, review_workflow.submit, payload.note)
 
 
@@ -483,7 +510,7 @@ def approve_document(
     doc: models.Document = Depends(require_document_access()),
     user: models.User = Depends(get_current_user),
 ):
-    """Admin: sign the document off. It becomes read-only."""
+    """Approver: sign the document off. It becomes read-only."""
     return _change(db, doc, user, review_workflow.approve, payload.comment)
 
 
@@ -494,19 +521,21 @@ def request_document_changes(
     doc: models.Document = Depends(require_document_access()),
     user: models.User = Depends(get_current_user),
 ):
-    """Admin: send the document back to the reviewer with a comment."""
+    """Approver: send the document back to the editor with a comment."""
     return _change(db, doc, user, review_workflow.request_changes, payload.comment)
 
 
 @router.get("/{document_id}/audit")
-def get_audit(doc: models.Document = Depends(require_document_access())):
+def get_audit(
+    doc: models.Document = Depends(require_document_access()),
+    viewer: models.User = Depends(get_current_user),
+):
     return [
         {
             "action": a.action,
             "detail": a.detail,
             "timestamp": a.timestamp.isoformat(),
-            "user_id": str(a.user_id) if a.user_id else None,
-            "user_email": _email(a.user),
+            "user_email": _identity(a.user, viewer),
         }
         for a in doc.audit_logs
     ]

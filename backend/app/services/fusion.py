@@ -27,7 +27,7 @@ _HEURISTIC_WEIGHTS = (0.35, 0.25, 0.15, 0.25)  # norm_conf, rule, nlp, norm_surp
 # this floor its 0.25 weight left confidently-read bad IDs and dates unflagged.
 RULE_FAILURE_FLOOR = 0.7
 
-# Scores at or above this need a reviewer's decision.
+# Scores at or above this should be checked by the editor.
 REVIEW_THRESHOLD = 0.4
 
 

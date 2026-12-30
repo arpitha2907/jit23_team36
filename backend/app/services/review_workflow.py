@@ -6,9 +6,9 @@
                                  ▼      │
                             changes_requested
 
-Reviewers correct and submit; admins check the changes and either approve or
-send the document back with a comment. Nobody approves their own corrections,
-and an approved document can no longer be changed.
+An editor corrects and submits their own document; an approver checks the
+changes and either approves it or sends it back with a comment. Nobody approves
+a document they uploaded or worked on, and an approved one can't be changed.
 """
 from datetime import datetime
 
@@ -36,17 +36,33 @@ def is_flagged(field: models.DocumentField) -> bool:
     return (field.fused_error_score or 0.0) >= fusion.REVIEW_THRESHOLD
 
 
+# "approve" is here because the first release logged each accepted word as one.
+# (A real approval ends the workflow, so it can't block a later decision.)
+_REVIEW_WORK = {
+    models.AuditAction.edit,
+    models.AuditAction.reject,
+    models.AuditAction.submit,
+    models.AuditAction.approve,
+}
+
+
 def _worked_on(doc: models.Document, user: models.User) -> bool:
-    return doc.submitted_by_id == user.id or any(
-        f.reviewed_by_id == user.id for f in doc.fields
+    """Judged from the audit trail, which remembers everyone who made a
+    decision; the fields only know who touched them last."""
+    return doc.owner_id == user.id or any(
+        a.user_id == user.id and a.action in _REVIEW_WORK for a in doc.audit_logs
     )
 
 
 def allowed_actions(doc: models.Document, user: models.User) -> list[str]:
-    if user.role == Role.reviewer and doc.status in _REVIEWABLE:
+    if (
+        user.role == Role.editor
+        and doc.owner_id == user.id
+        and doc.status in _REVIEWABLE
+    ):
         return ["correct", "submit"]
     if (
-        user.role == Role.admin
+        user.role == Role.approver
         and doc.status == Status.pending_approval
         and not _worked_on(doc, user)
     ):
@@ -57,12 +73,12 @@ def allowed_actions(doc: models.Document, user: models.User) -> list[str]:
 def _require(doc: models.Document, user: models.User, action: str) -> None:
     if action in allowed_actions(doc, user):
         return
-    needed = Role.reviewer if action in {"correct", "submit"} else Role.admin
+    needed = Role.editor if action in {"correct", "submit"} else Role.approver
     if user.role != needed:
-        raise NotAllowed(f"Only a {needed.value} can do this")
-    if needed == Role.admin and doc.status == Status.pending_approval:
+        raise NotAllowed(f"Only an {needed.value} can do this")
+    if needed == Role.approver and doc.status == Status.pending_approval:
         raise NotAllowed(
-            "You worked on this document's corrections, so another admin must decide"
+            "You uploaded or worked on this document, so another approver must decide"
         )
     raise WorkflowError(
         f"Not possible while the document is '{doc.status.value.replace('_', ' ')}'"
@@ -115,12 +131,9 @@ def apply_corrections(db: Session, doc, user, decisions) -> None:
 
 def submit(db: Session, doc, user, note: str | None) -> None:
     _require(doc, user, "submit")
-    undecided = sum(is_flagged(f) and not f.reviewed for f in doc.fields)
-    if undecided:
-        raise WorkflowError(
-            f"{undecided} flagged word{'s' if undecided != 1 else ''} still "
-            "need a decision before this can go for approval"
-        )
+    unchecked = sum(is_flagged(f) and not f.reviewed for f in doc.fields)
+    if unchecked and not any(f.reviewed for f in doc.fields):
+        raise WorkflowError("Check at least one flagged word before sending this for approval")
     doc.status = Status.pending_approval
     doc.submitted_by_id = user.id
     doc.submitted_at = datetime.utcnow()
@@ -128,6 +141,8 @@ def submit(db: Session, doc, user, note: str | None) -> None:
     doc.corrected_text = build_corrected_text(doc)
     changed = sum(f.accepted_correction is not None for f in doc.fields)
     detail = f"Sent for approval with {changed} correction{'s' if changed != 1 else ''}"
+    if unchecked:
+        detail += f", {unchecked} flagged word{'s' if unchecked != 1 else ''} not checked"
     if doc.review_note:
         detail += f": {doc.review_note}"
     _log(db, doc, user, models.AuditAction.submit, detail)
@@ -137,7 +152,7 @@ def _decide(doc, user, status: Status, comment: str | None) -> None:
     doc.status = status
     doc.decided_by_id = user.id
     doc.decided_at = datetime.utcnow()
-    doc.admin_comment = comment
+    doc.approver_comment = comment
 
 
 def approve(db: Session, doc, user, comment: str | None) -> None:

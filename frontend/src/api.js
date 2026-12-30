@@ -102,6 +102,11 @@ export async function submitCorrections(id, decisions) {
   return data
 }
 
+export async function getOriginalImageUrl(id) {
+  const response = await client.get(`/documents/${id}/original-image`, { responseType: 'blob' })
+  return URL.createObjectURL(response.data)
+}
+
 export async function submitForApproval(id, note) {
   const { data } = await client.post(`/documents/${id}/submit`, { note })
   return data

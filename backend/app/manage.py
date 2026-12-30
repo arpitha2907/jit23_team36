@@ -1,32 +1,26 @@
 """Server-side account management.
 
-Registration always creates an uploader, so the first admin has to be made
+Registration always creates an editor, so the first approver has to be made
 by someone with access to the server:
 
-    docker compose exec backend python -m app.manage set-role you@example.com admin
+    docker compose exec backend python -m app.manage set-role you@example.com approver
 
-After that, admins change roles from the app's Users page.
+After that, approvers change roles from the app's Users page.
 """
 import argparse
 import sys
 
-from sqlalchemy import func
-
 from app.db import models
 from app.db.database import SessionLocal, initialize_schema
+from app.services.accounts import AmbiguousEmail, find_user
 
 
-def set_role(db, email: str, role: str) -> bool:
-    user = (
-        db.query(models.User)
-        .filter(func.lower(models.User.email) == email.strip().lower())
-        .first()
-    )
-    if user is None:
-        return False
-    user.role = models.UserRole(role)
-    db.commit()
-    return True
+def set_role(db, email: str, role: str) -> models.User | None:
+    user = find_user(db, email)
+    if user is not None:
+        user.role = models.UserRole(role)
+        db.commit()
+    return user
 
 
 def main() -> int:
@@ -39,10 +33,15 @@ def main() -> int:
 
     initialize_schema()
     with SessionLocal() as db:
-        if not set_role(db, args.email, args.role):
+        try:
+            user = set_role(db, args.email, args.role)
+        except AmbiguousEmail as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        if user is None:
             print(f"No account for {args.email}. Register in the app first.", file=sys.stderr)
             return 1
-    print(f"{args.email} is now {args.role}")
+        print(f"{user.email} ({user.id}) is now {user.role.value}")
     return 0
 
 

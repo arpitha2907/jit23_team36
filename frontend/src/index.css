@@ -1464,6 +1464,10 @@ a {
   gap: var(--space-4);
 }
 
+.crop-note {
+  margin-top: var(--space-4);
+}
+
 .compare .preview-figure {
   margin: 0;
 }

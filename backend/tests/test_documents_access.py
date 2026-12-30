@@ -33,7 +33,7 @@ def _auth_headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_uploader_cannot_access_other_uploaders_document(client, db_session):
+def test_editor_cannot_access_other_editors_document(client, db_session):
     token_a = _register_and_login(client, "owner-a@example.com")
     user_a = db_session.query(models.User).filter_by(email="owner-a@example.com").first()
     doc = _make_document(db_session, user_a.id)
@@ -47,18 +47,18 @@ def test_uploader_cannot_access_other_uploaders_document(client, db_session):
     assert other_resp.status_code == 403
 
 
-def test_reviewer_is_not_ownership_restricted(client, db_session):
+def test_approver_is_not_ownership_restricted(client, db_session):
     token_a = _register_and_login(client, "owner-c@example.com")
     user_a = db_session.query(models.User).filter_by(email="owner-c@example.com").first()
     doc = _make_document(db_session, user_a.id)
 
-    _register_and_login(client, "reviewer-a@example.com")
-    reviewer = db_session.query(models.User).filter_by(email="reviewer-a@example.com").first()
-    reviewer.role = models.UserRole.reviewer
+    _register_and_login(client, "approver-a@example.com")
+    approver = db_session.query(models.User).filter_by(email="approver-a@example.com").first()
+    approver.role = models.UserRole.approver
     db_session.commit()
-    reviewer_token = _register_and_login(client, "reviewer-a@example.com")
+    approver_token = _register_and_login(client, "approver-a@example.com")
 
-    resp = client.get(f"/documents/{doc.id}/result", headers=_auth_headers(reviewer_token))
+    resp = client.get(f"/documents/{doc.id}/result", headers=_auth_headers(approver_token))
     assert resp.status_code == 200
 
 
@@ -67,7 +67,7 @@ def test_upload_temp_file_is_named_from_doc_id_not_client_filename(client, tmp_p
 
     monkeypatch.setattr(settings, "upload_dir", str(tmp_path))
 
-    token = _register_and_login(client, "uploader-d@example.com")
+    token = _register_and_login(client, "editor-d@example.com")
     # Minimal 1x1 PNG so the magic-byte check passes.
     png_bytes = bytes.fromhex(
         "89504e470d0a1a0a0000000d494844520000000100000001080600000"
