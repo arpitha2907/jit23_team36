@@ -33,9 +33,9 @@ class Settings(BaseSettings):
         os.getenv("LLM_SUGGESTIONS_ENABLED", "false").lower() == "true"
     )
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
-    openai_model: str = os.getenv("OPENAI_MODEL", "gpt-5-mini")
+    openai_model: str = os.getenv("OPENAI_MODEL", "gpt-6-luna")
     # Empty = don't send the parameter (for models without reasoning).
-    openai_reasoning_effort: str = os.getenv("OPENAI_REASONING_EFFORT", "minimal")
+    openai_reasoning_effort: str = os.getenv("OPENAI_REASONING_EFFORT", "low")
 
     upload_dir: str = os.getenv("UPLOAD_DIR", "./data/uploads")
     max_upload_size_mb: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", "15"))

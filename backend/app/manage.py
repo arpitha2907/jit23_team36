@@ -1,11 +1,11 @@
 """Server-side account management.
 
-Registration always creates an uploader, so the first admin has to be made
+Registration always creates an editor, so the first approver has to be made
 by someone with access to the server:
 
-    docker compose exec backend python -m app.manage set-role you@example.com admin
+    docker compose exec backend python -m app.manage set-role you@example.com approver
 
-After that, admins change roles from the app's Users page.
+After that, approvers change roles from the app's Users page.
 """
 import argparse
 import sys

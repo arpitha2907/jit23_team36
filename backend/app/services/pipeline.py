@@ -37,10 +37,10 @@ def process_document(
     ocr_languages: str | list[str] | None = None,
 ) -> dict:
     normalized_languages = languages.normalize_language_codes(ocr_languages)
-    processed_image, deskew_angle = preprocessing.preprocess_image(image_path)
-    image_height, image_width = processed_image.shape[:2]
+    page = preprocessing.preprocess_image(image_path)
+    image_height, image_width = page.image.shape[:2]
 
-    ocr_result = ocr_service.run_ocr(processed_image, languages=normalized_languages)
+    ocr_result = ocr_service.run_ocr(page.image, languages=normalized_languages)
     words = field_extraction.annotate_field_labels(
         field_extraction.split_glued_labels(ocr_result["words"])
     )
@@ -162,5 +162,6 @@ def process_document(
         "fields": fields,
         "image_width": image_width,
         "image_height": image_height,
-        "deskew_angle": deskew_angle,
+        "page_matrix": page.matrix,
+        "cropped": page.cropped,
     }

@@ -32,7 +32,9 @@ def run_ocr(image: np.ndarray, languages: str | list[str] | None = None) -> dict
     data = pytesseract.image_to_data(
         image,
         lang=lang,
-        config="--psm 6",
+        # One column of text of varying sizes. Mode 6 (a uniform block) also
+        # tries to read the photo and pattern on a card as words.
+        config="--psm 4",
         output_type=Output.DICT,
     )
     words = []

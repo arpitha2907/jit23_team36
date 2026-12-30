@@ -23,11 +23,11 @@ Context-Aware Detection
 (Field Schema + Rules + NLP + ML)
         │
         ▼
-Reviewer Corrects
+Editor Corrects
 (Spell Check + Context AI)
         │
         ▼
-Admin Approves or Requests Changes
+Approver Approves or Requests Changes
         │
         ▼
 Secure Storage
@@ -91,12 +91,12 @@ By default the project runs completely offline using:
 ### Optional: GPT correction suggestions
 
 Set `LLM_SUGGESTIONS_ENABLED=true` and `OPENAI_API_KEY` (and optionally
-`OPENAI_MODEL`, default `gpt-5-mini`) to add GPT suggestions for flagged
+`OPENAI_MODEL`, default `gpt-6-luna`) to add GPT suggestions for flagged
 free-text words such as names, addresses and remarks. The pipeline makes one
 batched call per document and puts GPT's candidates ahead of the local
 dictionary/BERT ones; for words GPT judges already correct (or pure scanner
-noise) the local candidates are hidden too. Reviewers still approve every
-change. `OPENAI_REASONING_EFFORT` (default `minimal`) trades suggestion
+noise) the local candidates are hidden too. An editor still decides on every
+change. `OPENAI_REASONING_EFFORT` (default `low`) trades suggestion
 quality for speed; leave it empty for models without reasoning.
 
 This is the only feature that sends document text off the machine. Only
@@ -179,18 +179,17 @@ npm run dev
 
 | Role | Can do |
 |------|--------|
-| uploader | Upload documents and follow their own |
-| reviewer | Correct any document and send it for approval |
-| admin | Check the changes, approve or return a document, manage user roles |
+| editor | Upload documents, correct their own and send them for approval |
+| approver | See every document, approve or return it, manage user roles |
 
-Every new account is an uploader. Create the first admin from the server, after
+Every new account is an editor. Create the first approver from the server, after
 registering that email in the app:
 
 ```bash
-docker compose exec backend python -m app.manage set-role you@example.com admin
+docker compose exec backend python -m app.manage set-role you@example.com approver
 ```
 
-After that, admins change roles on the **Users** page.
+After that, approvers change roles on the **Users** page.
 
 ```text
 needs_review ──submit──> pending_approval ──approve──> approved (locked)
@@ -200,9 +199,11 @@ needs_review ──submit──> pending_approval ──approve──> approved 
                           changes_requested
 ```
 
-- A reviewer must decide every flagged word before submitting.
-- Requesting changes needs a comment, which the reviewer sees.
-- Nobody can approve a document they corrected or submitted themselves.
+- An editor must check at least one flagged word before submitting. The approver
+  sees which flagged words were not checked.
+- Editors only see their own documents, because anyone can register.
+- Requesting changes needs a comment, which the editor sees.
+- Nobody can approve a document they uploaded, corrected or submitted.
 - Approved documents are read-only. Until then, downloads are named `DRAFT`.
 - Every step is written to the audit trail with the user and time.
 
@@ -215,16 +216,16 @@ needs_review ──submit──> pending_approval ──approve──> approved 
 | `/auth/register` | POST | Register a new user |
 | `/auth/login` | POST | User login |
 | `/auth/me` | GET | The signed-in user |
-| `/auth/users` | GET | List users (admin) |
-| `/auth/users/{id}/role` | PATCH | Change a user's role (admin) |
+| `/auth/users` | GET | List users (approver) |
+| `/auth/users/{id}/role` | PATCH | Change a user's role (approver) |
 | `/documents` | GET | List documents, optionally by `status` |
 | `/documents/upload` | POST | Upload a document image with `doc_type` and `ocr_languages` (for example `eng`, `hin`, or `eng+hin`) |
 | `/documents/{id}/status` | GET | Check processing status |
 | `/documents/{id}/result` | GET | OCR results and suggestions |
-| `/documents/{id}/correct` | POST | Save corrections (reviewer) |
-| `/documents/{id}/submit` | POST | Send for approval (reviewer) |
-| `/documents/{id}/approve` | POST | Approve (admin) |
-| `/documents/{id}/request-changes` | POST | Return with a comment (admin) |
+| `/documents/{id}/correct` | POST | Save corrections (editor) |
+| `/documents/{id}/submit` | POST | Send for approval (editor) |
+| `/documents/{id}/approve` | POST | Approve (approver) |
+| `/documents/{id}/request-changes` | POST | Return with a comment (approver) |
 | `/documents/{id}/download/image` | GET | Download the layout-preserving corrected PNG |
 | `/documents/{id}/download/text` | GET | Download reviewed text as UTF-8 plain text |
 | `/documents/{id}/audit` | GET | View audit logs |
@@ -298,7 +299,7 @@ Suggested corrections are generated using:
 
 Corrections are **never applied automatically**.
 
-A reviewer decides on every flagged word, and an admin approves the result.
+An editor decides on the flagged words, and an approver signs off the result.
 
 ---
 
@@ -333,6 +334,37 @@ The application includes:
 - Secure upload workflow
 
 For production deployments, HTTPS/TLS should be enabled using a reverse proxy such as Nginx or Caddy.
+
+---
+
+# Measuring Accuracy
+
+`ml/benchmark` makes fake ID-style documents with known text (flat scans, clear
+photos, difficult photos and cards on a cluttered desk) and scores the pipeline.
+No real documents are used.
+
+```bash
+cd ml/benchmark
+python generate_samples.py --out data/dev --seed 1    # tune on these
+python generate_samples.py --out data/test --seed 2   # report these
+python evaluate.py data/test --fast                   # reading only
+python evaluate.py data/test --kind hard_photo        # with the language model
+```
+
+Reading accuracy on the 40 held-out samples (seed 2), before and after document
+cropping, light correction and enlargement were added:
+
+| Image | Words right, before | after | Character errors, before | after |
+|---|---|---|---|---|
+| Flat scan | 99.4% | 99.7% | 0.1% | 0.0% |
+| Clear photo | 99.7% | 100.0% | 0.0% | 0.0% |
+| Difficult photo | 95.2% | 99.4% | 2.5% | 0.1% |
+| Cluttered desk | 91.0% | 99.2% | 129.1% | 0.1% |
+| **All** | **96.3%** | **99.6%** | **33.1%** | **0.1%** |
+
+Errors above 100% mean more background was read as text than the card contains.
+These are simulated photos in printed Latin fonts: expect lower accuracy on real
+ones, and measure separately for Indian languages.
 
 ---
 

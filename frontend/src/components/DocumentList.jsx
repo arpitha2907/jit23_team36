@@ -6,8 +6,8 @@ import StatusBadge from './StatusBadge'
 
 const PAGE_SIZE = 25
 
-// Each role starts on the documents waiting for them.
-const DEFAULT_FILTER = { reviewer: 'needs_review', admin: 'pending_approval', uploader: '' }
+// Approvers start on the documents waiting for them.
+const DEFAULT_FILTER = { approver: 'pending_approval', editor: '' }
 
 export default function DocumentList({ role, onOpen }) {
   const [filter, setFilter] = useState(DEFAULT_FILTER[role] ?? '')
@@ -46,12 +46,12 @@ export default function DocumentList({ role, onOpen }) {
       <div className="card__header">
         <div className="card__title-group">
           <h1 id="list-heading" className="page-title">
-            {role === 'uploader' ? 'My documents' : 'Documents'}
+            {role === 'editor' ? 'My documents' : 'Documents'}
           </h1>
           <p className="text-sm muted">
-            {role === 'reviewer' && 'Correct flagged words, then send the document for approval.'}
-            {role === 'admin' && 'Check what reviewers changed, then approve or send it back.'}
-            {role === 'uploader' && 'Follow each upload through review and approval.'}
+            {role === 'approver'
+              ? 'Check what editors changed, then approve or send it back.'
+              : 'Correct flagged words, then send the document for approval.'}
           </p>
         </div>
         <label className="field__label" htmlFor="status-filter">
@@ -99,7 +99,7 @@ export default function DocumentList({ role, onOpen }) {
             <caption className="sr-only">Documents, newest first.</caption>
             <thead role="rowgroup">
               <tr role="row">
-                {['Document', 'Status', 'Flagged', 'Corrected', 'Reviewer', 'Uploaded'].map((h) => (
+                {['Document', 'Status', 'Flagged', 'Corrected', 'Uploaded'].map((h) => (
                   <th key={h} role="columnheader" scope="col">
                     {h}
                   </th>
@@ -130,9 +130,6 @@ export default function DocumentList({ role, onOpen }) {
                   </td>
                   <td role="cell" data-label="Corrected">
                     {d.corrected_count}
-                  </td>
-                  <td role="cell" data-label="Reviewer">
-                    {d.submitted_by_email ?? '—'}
                   </td>
                   <td role="cell" data-label="Uploaded">
                     {formatTime(d.created_at)}

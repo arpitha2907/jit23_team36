@@ -1,4 +1,4 @@
-"""Reviewer corrects and submits; a different admin approves or returns it."""
+"""An editor corrects and submits; an approver signs off or returns it."""
 import uuid
 from datetime import datetime, timedelta
 
@@ -21,7 +21,7 @@ def sign_in(client, db_session):
     def _sign_in(role: str) -> dict:
         email = f"{role}-{uuid.uuid4().hex[:8]}@example.com"
         client.post("/auth/register", json={"email": email, "password": PASSWORD})
-        if role != "uploader":
+        if role != "editor":
             assert manage.set_role(db_session, email, role)
         login = client.post("/auth/login", data={"username": email, "password": PASSWORD})
         return {
@@ -38,7 +38,7 @@ def sign_in(client, db_session):
 
 @pytest.fixture()
 def document(db_session, sign_in):
-    owner = sign_in("uploader")
+    owner = sign_in("editor")
     doc = models.Document(
         owner_id=uuid.UUID(owner["id"]),
         original_filename="card.png",
@@ -71,105 +71,127 @@ def _correct(client, doc, user, index, value):
     return _act(client, doc, user, "correct", {"decisions": [decision]})
 
 
-def _submitted(client, doc, reviewer):
-    _correct(client, doc, reviewer, 0, "Name:")
-    _correct(client, doc, reviewer, 2, "Town:")
-    resp = _act(client, doc, reviewer, "submit", {"note": "Two typos"})
+def _submitted(client, doc, editor):
+    _correct(client, doc, editor, 0, "Name:")
+    _correct(client, doc, editor, 2, "Town:")
+    resp = _act(client, doc, editor, "submit", {"note": "Two typos"})
     assert resp.status_code == 200, resp.text
     return resp
 
 
 def test_full_cycle(client, sign_in, document):
-    reviewer, admin = sign_in("reviewer"), sign_in("admin")
+    editor, approver = document["owner"], sign_in("approver")
 
-    submitted = _submitted(client, document, reviewer).json()
+    submitted = _submitted(client, document, editor).json()
     assert submitted["status"] == "pending_approval"
     assert submitted["allowed_actions"] == []
     # Both separate saves survive, and so do the line breaks.
     assert submitted["corrected_text"] == "Name: Asha\nTown: Mysuru"
 
-    # The reviewer can't change it while the admin is looking at it.
-    assert _correct(client, document, reviewer, 1, "Usha").status_code == 409
+    # The editor can't change it while the approver is looking at it.
+    assert _correct(client, document, editor, 1, "Usha").status_code == 409
 
-    blank = _act(client, document, admin, "request-changes", {"comment": "  "})
+    blank = _act(client, document, approver, "request-changes", {"comment": "  "})
     assert blank.status_code == 422
-    returned = _act(client, document, admin, "request-changes", {"comment": "Check line 2"})
+    returned = _act(client, document, approver, "request-changes", {"comment": "Check line 2"})
     assert returned.json()["status"] == "changes_requested"
 
-    fixed = _correct(client, document, reviewer, 2, "Taluk:").json()
-    assert fixed["admin_comment"] == "Check line 2"
+    fixed = _correct(client, document, editor, 2, "Taluk:").json()
+    assert fixed["approver_comment"] == "Check line 2"
     assert fixed["corrected_text"] == "Name: Asha\nTaluk: Mysuru"
-    assert _act(client, document, reviewer, "submit").status_code == 200
+    assert _act(client, document, editor, "submit").status_code == 200
 
-    approved = _act(client, document, admin, "approve", {"comment": "Good"}).json()
+    approved = _act(client, document, approver, "approve", {"comment": "Good"}).json()
     assert approved["status"] == "approved"
-    assert approved["decided_by_email"] == admin["email"]
-    assert approved["submitted_by_email"] == reviewer["email"]
+    assert approved["decided_by_email"] == approver["email"]
+    assert approved["submitted_by_email"] == editor["email"]
 
     # Approved is final.
-    assert _correct(client, document, reviewer, 1, "Usha").status_code == 409
-    assert _act(client, document, admin, "request-changes", {"comment": "x"}).status_code == 409
+    assert _correct(client, document, editor, 1, "Usha").status_code == 409
+    assert _act(client, document, approver, "request-changes", {"comment": "x"}).status_code == 409
 
-    audit = client.get(f"/documents/{document['id']}/audit", headers=admin["headers"]).json()
+    audit = client.get(f"/documents/{document['id']}/audit", headers=approver["headers"]).json()
     assert [a["action"] for a in audit] == [
         "edit", "edit", "submit", "request_changes", "edit", "submit", "approve",
     ]
-    assert audit[-1]["user_email"] == admin["email"]
+    assert audit[-1]["user_email"] == approver["email"]
 
 
-def test_cannot_submit_with_undecided_flagged_words(client, sign_in, document):
-    reviewer = sign_in("reviewer")
-    _correct(client, document, reviewer, 0, "Name:")
-    resp = _act(client, document, reviewer, "submit")
+def test_one_checked_word_is_enough_to_submit(client, sign_in, document):
+    editor, approver = document["owner"], sign_in("approver")
+    resp = _act(client, document, editor, "submit")
     assert resp.status_code == 409
-    assert "1 flagged word" in resp.json()["detail"]
-    # Confirming the OCR text counts as a decision.
-    _correct(client, document, reviewer, 2, None)
-    assert _act(client, document, reviewer, "submit").status_code == 200
+    assert "at least one" in resp.json()["detail"]
+    # Confirming the OCR text counts as checking it.
+    _correct(client, document, editor, 0, None)
+    assert _act(client, document, editor, "submit").status_code == 200
+    # The approver is told what was skipped.
+    audit = client.get(f"/documents/{document['id']}/audit", headers=approver["headers"]).json()
+    assert audit[-1]["detail"] == (
+        "Sent for approval with 0 corrections, 1 flagged word not checked"
+    )
+
+
+def test_document_with_nothing_flagged_can_be_submitted(client, db_session, document):
+    for field in db_session.query(models.DocumentField).filter_by(
+        document_id=uuid.UUID(document["id"])
+    ):
+        field.fused_error_score = 0.1
+    db_session.commit()
+    assert _act(client, document, document["owner"], "submit").status_code == 200
 
 
 def test_each_role_only_does_its_own_step(client, sign_in, document):
-    reviewer, admin = sign_in("reviewer"), sign_in("admin")
-    for user in (admin, document["owner"]):
+    editor, stranger, approver = document["owner"], sign_in("editor"), sign_in("approver")
+    for user in (approver, stranger):
         assert _correct(client, document, user, 0, "Name:").status_code == 403
         assert _act(client, document, user, "submit").status_code == 403
-    assert _act(client, document, admin, "approve").status_code == 409  # not submitted
+    assert _act(client, document, approver, "approve").status_code == 409  # not submitted
+    upload = client.post(
+        "/documents/upload", files={"file": ("a.png", b"x")}, headers=approver["headers"]
+    )
+    assert upload.status_code == 403
 
-    _submitted(client, document, reviewer)
-    for user in (reviewer, document["owner"]):
+    _submitted(client, document, editor)
+    for user in (editor, stranger):
         assert _act(client, document, user, "approve").status_code == 403
 
 
-def test_nobody_approves_their_own_corrections(client, db_session, sign_in, document):
-    reviewer = sign_in("reviewer")
-    _submitted(client, document, reviewer)
-    manage.set_role(db_session, reviewer["email"], "admin")
-    resp = _act(client, document, reviewer, "approve")
+def test_nobody_approves_their_own_document(client, db_session, sign_in, document):
+    editor = document["owner"]
+    _submitted(client, document, editor)
+    manage.set_role(db_session, editor["email"], "approver")
+    resp = _act(client, document, editor, "approve")
     assert resp.status_code == 403
-    assert "another admin" in resp.json()["detail"]
-    assert _act(client, document, sign_in("admin"), "approve").status_code == 200
+    assert "another approver" in resp.json()["detail"]
+    assert _act(client, document, sign_in("approver"), "approve").status_code == 200
 
 
-def test_earlier_reviewer_still_cannot_approve(client, db_session, sign_in, document):
-    """Someone else redoing the work must not erase who did it first."""
-    first, second = sign_in("reviewer"), sign_in("reviewer")
-    _correct(client, document, first, 0, "Nime:")
-    _submitted(client, document, second)
-    manage.set_role(db_session, first["email"], "admin")
-    assert _act(client, document, first, "approve").status_code == 403
+def test_past_reviewer_of_someone_elses_document_cannot_approve(
+    client, db_session, sign_in, document
+):
+    """Under the old roles, reviewers corrected other people's documents."""
+    helper = sign_in("editor")
+    db_session.add(
+        models.AuditLog(
+            document_id=uuid.UUID(document["id"]), user_id=uuid.UUID(helper["id"]),
+            action=models.AuditAction.edit, detail="x",
+        )
+    )
+    db_session.commit()
+    _submitted(client, document, document["owner"])
+    manage.set_role(db_session, helper["email"], "approver")
+    assert _act(client, document, helper, "approve").status_code == 403
 
 
-def test_uploader_does_not_see_staff_identities_or_notes(client, sign_in, document):
-    reviewer, admin = sign_in("reviewer"), sign_in("admin")
-    _submitted(client, document, reviewer)
-    _act(client, document, admin, "request-changes", {"comment": "Internal remark"})
-    owner = document["owner"]["headers"]
-    for path in ("/documents", f"/documents/{document['id']}/result",
-                 f"/documents/{document['id']}/audit"):
-        body = client.get(path, headers=owner).text
-        for secret in (reviewer["email"], admin["email"], reviewer["id"], admin["id"],
-                       "Internal remark", "Two typos"):
-            assert secret not in body, (path, secret)
+def test_editor_sees_the_comment_but_not_the_approvers_account(client, sign_in, document):
+    editor, approver = document["owner"], sign_in("approver")
+    _submitted(client, document, editor)
+    _act(client, document, approver, "request-changes", {"comment": "Check line 2"})
+    for path in ("result", "audit"):
+        body = client.get(f"/documents/{document['id']}/{path}", headers=editor["headers"]).text
+        assert "Check line 2" in body and '"Approver"' in body
+        assert approver["email"] not in body and approver["id"] not in body
 
 
 def test_accounts_differing_only_in_case_are_never_confused(client, db_session):
@@ -177,8 +199,8 @@ def test_accounts_differing_only_in_case_are_never_confused(client, db_session):
         db_session.add(models.User(email=email, hashed_password=hash_password(PASSWORD)))
     db_session.commit()
     with pytest.raises(AmbiguousEmail):
-        manage.set_role(db_session, "twin@example.com", "admin")
-    assert manage.set_role(db_session, "TWIN@example.com", "admin").email == "TWIN@example.com"
+        manage.set_role(db_session, "twin@example.com", "approver")
+    assert manage.set_role(db_session, "TWIN@example.com", "approver").email == "TWIN@example.com"
 
     def login(email):
         return client.post(
@@ -190,18 +212,18 @@ def test_accounts_differing_only_in_case_are_never_confused(client, db_session):
 
 
 def test_changing_back_to_original_clears_the_correction(client, sign_in, document):
-    reviewer = sign_in("reviewer")
-    _correct(client, document, reviewer, 0, "Name:")
-    result = _correct(client, document, reviewer, 0, None).json()
+    editor = document["owner"]
+    _correct(client, document, editor, 0, "Name:")
+    result = _correct(client, document, editor, 0, None).json()
     assert result["fields"][0]["accepted_correction"] is None
     assert result["corrected_text"].startswith("Nane:")
 
 
 def test_bad_corrections_are_rejected_not_ignored(client, sign_in, document):
-    reviewer = sign_in("reviewer")
-    assert _correct(client, document, reviewer, 0, "   ").status_code == 422
+    editor = document["owner"]
+    assert _correct(client, document, editor, 0, "   ").status_code == 422
     stranger = {**document, "fields": [str(uuid.uuid4())]}
-    assert _correct(client, stranger, reviewer, 0, "x").status_code == 422
+    assert _correct(client, stranger, editor, 0, "x").status_code == 422
 
 
 def test_document_list_is_scoped_by_role(client, sign_in, document):
@@ -211,19 +233,19 @@ def test_document_list_is_scoped_by_role(client, sign_in, document):
         return {d["id"]: d for d in resp.json()}
 
     assert document["id"] in ids(document["owner"])
-    assert ids(sign_in("uploader")) == {}
-    row = ids(sign_in("reviewer"), "?status=needs_review&limit=200")[document["id"]]
+    assert ids(sign_in("editor")) == {}
+    row = ids(sign_in("approver"), "?status=needs_review&limit=200")[document["id"]]
     assert (row["flagged_count"], row["corrected_count"]) == (2, 0)
-    assert document["id"] not in ids(sign_in("admin"), "?status=approved&limit=200")
+    assert document["id"] not in ids(sign_in("approver"), "?status=approved&limit=200")
 
 
 def test_malformed_document_id_is_a_client_error(client, sign_in):
-    resp = client.get("/documents/not-a-uuid/result", headers=sign_in("reviewer")["headers"])
+    resp = client.get("/documents/not-a-uuid/result", headers=sign_in("editor")["headers"])
     assert resp.status_code == 422
 
 
 def test_interrupted_processing_is_reported_as_failed(client, db_session, sign_in):
-    owner = sign_in("uploader")
+    owner = sign_in("editor")
     doc = models.Document(
         owner_id=uuid.UUID(owner["id"]), original_filename="x.png",
         encrypted_image_path="x", status=models.DocumentStatus.processing,
@@ -235,20 +257,20 @@ def test_interrupted_processing_is_reported_as_failed(client, db_session, sign_i
     assert resp.json()["status"] == "failed"
 
 
-def test_user_management_is_admin_only(client, sign_in):
-    admin, uploader = sign_in("admin"), sign_in("uploader")
-    assert client.get("/auth/users", headers=uploader["headers"]).status_code == 403
-    listed = client.get("/auth/users", headers=admin["headers"]).json()
-    assert uploader["email"] in {u["email"] for u in listed}
+def test_user_management_is_approver_only(client, sign_in):
+    approver, editor = sign_in("approver"), sign_in("editor")
+    assert client.get("/auth/users", headers=editor["headers"]).status_code == 403
+    listed = client.get("/auth/users", headers=approver["headers"]).json()
+    assert editor["email"] in {u["email"] for u in listed}
     assert not any("password" in key for u in listed for key in u)
 
     def set_role(user, role):
         return client.patch(
-            f"/auth/users/{user['id']}/role", json={"role": role}, headers=admin["headers"]
+            f"/auth/users/{user['id']}/role", json={"role": role}, headers=approver["headers"]
         ).status_code
 
-    assert set_role(uploader, "reviewer") == 200
-    assert set_role(admin, "uploader") == 409
+    assert set_role(editor, "approver") == 200
+    assert set_role(approver, "editor") == 409
 
 
 def test_registration_rejects_bad_input_and_duplicate_case(client):
@@ -277,7 +299,10 @@ def test_database_from_the_first_release_is_upgraded(engine):
                 "('processing', 'needs_review', 'approved', 'failed')",
                 "CREATE TYPE auditaction AS ENUM "
                 "('upload', 'process', 'approve', 'reject', 'edit')",
-                "CREATE TABLE users (id UUID PRIMARY KEY)",
+                "CREATE TYPE userrole AS ENUM ('uploader', 'reviewer', 'admin')",
+                "CREATE TABLE users (id UUID PRIMARY KEY, role userrole)",
+                "INSERT INTO users SELECT gen_random_uuid(), r "
+                "FROM unnest(enum_range(NULL::userrole)) r",
                 "CREATE TABLE documents (id UUID PRIMARY KEY, status documentstatus)",
                 "CREATE TABLE document_fields (id UUID PRIMARY KEY)",
                 "INSERT INTO documents VALUES (gen_random_uuid(), 'approved')",
@@ -286,7 +311,9 @@ def test_database_from_the_first_release_is_upgraded(engine):
         initialize_schema(old)
         initialize_schema(old)  # and again: must be repeatable
         with old.connect() as conn:
-            # "Approved" without an admin is reopened, once, and on the record.
+            roles = conn.scalars(text("SELECT role::text FROM users ORDER BY 1")).all()
+            assert roles == ["approver", "editor", "editor"]
+            # "Approved" without an approver is reopened, once, and on the record.
             assert conn.scalar(text("SELECT status FROM documents")) == "needs_review"
             assert conn.scalar(text("SELECT count(*) FROM audit_logs")) == 1
         with old.begin() as conn:

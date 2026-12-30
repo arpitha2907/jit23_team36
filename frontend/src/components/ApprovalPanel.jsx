@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { approveDocument, errorText, requestChanges } from '../api'
 import { AlertIcon, CheckIcon } from './Icons'
 
-export default function ApprovalPanel({ documentId, onUpdated }) {
+export default function ApprovalPanel({ documentId, unchecked, onUpdated }) {
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
@@ -10,7 +10,7 @@ export default function ApprovalPanel({ documentId, onUpdated }) {
   async function decide(kind) {
     setError('')
     if (kind === 'return' && !comment.trim()) {
-      setError('Tell the reviewer what needs to change.')
+      setError('Tell the editor what needs to change.')
       return
     }
     setBusy(kind)
@@ -28,20 +28,29 @@ export default function ApprovalPanel({ documentId, onUpdated }) {
     <section className="card" aria-labelledby="approval-heading">
       <div className="stack">
         <h2 id="approval-heading">Your decision</h2>
+        {unchecked > 0 && (
+          <p className="alert alert--warning">
+            <AlertIcon className="alert__icon" width={16} height={16} />
+            <span>
+              The editor didn’t check {unchecked} flagged word{unchecked === 1 ? '' : 's'}. Compare{' '}
+              {unchecked === 1 ? 'it' : 'them'} with the scan before approving.
+            </span>
+          </p>
+        )}
         <div className="field">
-          <label className="field__label" htmlFor="admin-comment">
-            Comment for the reviewer
+          <label className="field__label" htmlFor="approver-comment">
+            Comment for the editor
           </label>
           <textarea
-            id="admin-comment"
+            id="approver-comment"
             className="input"
             rows={3}
             maxLength={2000}
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            aria-describedby="admin-comment-hint"
+            aria-describedby="approver-comment-hint"
           />
-          <p id="admin-comment-hint" className="field__hint">
+          <p id="approver-comment-hint" className="field__hint">
             Required when you request changes. Approving locks the document.
           </p>
         </div>

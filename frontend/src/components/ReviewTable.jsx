@@ -23,7 +23,7 @@ function ScoreMeter({ field }) {
   )
 }
 
-// The reviewer's decision for a word: an unsaved one wins over the saved one.
+// The editor's decision for a word: an unsaved one wins over the saved one.
 function decisionFor(field, unsaved) {
   if (unsaved[field.id]) return { ...unsaved[field.id], saved: false }
   if (!field.reviewed) return null
@@ -48,6 +48,8 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
   const fields = result.fields
   const flagged = fields.filter((f) => f.flagged)
   const undecided = flagged.filter((f) => !decisionFor(f, unsaved)).length
+  // One checked word is enough to send; the approver sees what was skipped.
+  const canSubmit = flagged.length === 0 || fields.some((f) => decisionFor(f, unsaved))
   const unsavedCount = Object.keys(unsaved).length
 
   const visible = useMemo(() => {
@@ -108,7 +110,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
           <h2 id="results-heading">Detected words</h2>
           <p className="text-sm muted">
             {flagged.length} of {fields.length} words flagged
-            {editable && `, ${undecided} still need a decision`}
+            {editable && `, ${undecided} not checked yet`}
           </p>
         </div>
       </div>
@@ -253,7 +255,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                               ? `${decision.saved ? 'Corrected to' : 'Unsaved: change to'} “${decision.corrected_value}”`
                               : `${decision.saved ? 'Kept as scanned' : 'Unsaved: keep as scanned'}`
                             : f.flagged
-                              ? 'Not decided yet'
+                              ? 'Not checked yet'
                               : ''}
                           {decision && !decision.saved && (
                             <button type="button" className="link-btn" onClick={() => undo(f)}>
@@ -276,7 +278,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
         <div className="card__section stack">
           <div className="field">
             <label className="field__label" htmlFor="review-note">
-              Note for the admin (optional)
+              Note for the approver (optional)
             </label>
             <textarea
               id="review-note"
@@ -299,7 +301,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
             <button
               type="button"
               className="btn btn--primary"
-              disabled={Boolean(busy) || undecided > 0}
+              disabled={Boolean(busy) || !canSubmit}
               aria-describedby="submit-hint"
               onClick={() => save(true)}
             >
@@ -307,9 +309,11 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
             </button>
           </div>
           <p id="submit-hint" className="text-sm muted">
-            {undecided > 0
-              ? `Decide the remaining ${undecided} flagged word${undecided === 1 ? '' : 's'} first.`
-              : 'Once sent, you can’t edit unless the admin requests changes.'}
+            {!canSubmit
+              ? 'Check at least one flagged word first.'
+              : undecided > 0
+                ? `You can send this now. The approver will see that ${undecided} flagged word${undecided === 1 ? ' wasn’t' : 's weren’t'} checked.`
+                : 'Once sent, you can’t edit unless the approver requests changes.'}
           </p>
         </div>
       )}

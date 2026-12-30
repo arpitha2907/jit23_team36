@@ -20,28 +20,27 @@ from app.db.database import Base
 
 
 class UserRole(str, enum.Enum):
-    uploader = "uploader"
-    reviewer = "reviewer"
-    admin = "admin"
+    editor = "editor"  # uploads documents and corrects their own
+    approver = "approver"  # signs off everyone's documents and manages users
 
 
 class DocumentStatus(str, enum.Enum):
     processing = "processing"
-    needs_review = "needs_review"  # waiting for a reviewer
-    pending_approval = "pending_approval"  # reviewer finished, waiting for an admin
-    changes_requested = "changes_requested"  # admin sent it back to the reviewer
-    approved = "approved"  # signed off by an admin; read-only from here on
+    needs_review = "needs_review"  # waiting for its editor
+    pending_approval = "pending_approval"  # editor finished, waiting for an approver
+    changes_requested = "changes_requested"  # approver sent it back to the editor
+    approved = "approved"  # signed off by an approver; read-only from here on
     failed = "failed"
 
 
 class AuditAction(str, enum.Enum):
     upload = "upload"
     process = "process"
-    edit = "edit"  # reviewer corrected a word
-    reject = "reject"  # reviewer kept the OCR text as it was
-    submit = "submit"  # reviewer sent the document for approval
-    request_changes = "request_changes"  # admin returned it
-    approve = "approve"  # admin signed the document off
+    edit = "edit"  # editor corrected a word
+    reject = "reject"  # editor kept the OCR text as it was
+    submit = "submit"  # editor sent the document for approval
+    request_changes = "request_changes"  # approver returned it
+    approve = "approve"  # approver signed the document off
 
 
 class User(Base):
@@ -50,7 +49,7 @@ class User(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email = Column(String, unique=True, index=True, nullable=False)
     hashed_password = Column(String, nullable=False)
-    role = Column(Enum(UserRole), default=UserRole.uploader, nullable=False)
+    role = Column(Enum(UserRole), default=UserRole.editor, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -68,16 +67,20 @@ class Document(Base):
     status = Column(Enum(DocumentStatus), default=DocumentStatus.processing, nullable=False)
     image_width = Column(Integer, nullable=True)
     image_height = Column(Integer, nullable=True)
-    # Rotation applied before OCR; word boxes are relative to the rotated page.
+    # How the page OCR saw was cut from the photo (JSON 3x3 matrix); word boxes
+    # are relative to that page. Older documents only have a rotation angle.
+    page_matrix = Column(Text, nullable=True)
     deskew_angle = Column(Float, nullable=True)
+    cropped = Column(Boolean, nullable=True)  # surroundings were cut away
 
     # Approval workflow (see services/review_workflow.py).
     submitted_by_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     submitted_at = Column(DateTime, nullable=True)
-    review_note = Column(Text, nullable=True)  # reviewer -> admin
+    review_note = Column(Text, nullable=True)  # editor -> approver
     decided_by_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
     decided_at = Column(DateTime, nullable=True)
-    admin_comment = Column(Text, nullable=True)  # admin -> reviewer
+    # approver -> editor; the column predates the two-role model.
+    approver_comment = Column("admin_comment", Text, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

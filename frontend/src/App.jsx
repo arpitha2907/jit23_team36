@@ -84,8 +84,9 @@ export default function App() {
 
   const pages = [
     { id: 'documents', label: 'Documents' },
-    { id: 'upload', label: 'Upload' },
-    ...(me?.role === 'admin' ? [{ id: 'users', label: 'Users' }] : []),
+    me?.role === 'approver'
+      ? { id: 'users', label: 'Users' }
+      : { id: 'upload', label: 'Upload' },
   ]
 
   return (
@@ -153,8 +154,8 @@ export default function App() {
                 </button>
               ))}
             </nav>
-            {page === 'upload' && <Upload onProcessed={(id) => goTo('documents', id)} />}
-            {page === 'users' && me.role === 'admin' && <Users me={me} />}
+            {page === 'upload' && me.role === 'editor' && <Upload onProcessed={(id) => goTo('documents', id)} />}
+            {page === 'users' && me.role === 'approver' && <Users me={me} />}
             {page === 'documents' &&
               (documentId ? (
                 <DocumentView

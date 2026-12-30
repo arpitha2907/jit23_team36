@@ -24,7 +24,7 @@ def me(user: models.User = Depends(get_current_user)):
 @router.get("/users", response_model=list[schemas.UserOut])
 def list_users(
     db: Session = Depends(get_db),
-    _admin: models.User = Depends(require_role(models.UserRole.admin)),
+    _approver: models.User = Depends(require_role(models.UserRole.approver)),
 ):
     return db.query(models.User).order_by(models.User.email).all()
 
@@ -40,7 +40,7 @@ def register(payload: schemas.UserCreate, db: Session = Depends(get_db)):
     user = models.User(
         email=payload.email,
         hashed_password=hash_password(payload.password),
-        role=models.UserRole.uploader,
+        role=models.UserRole.editor,
     )
     db.add(user)
     db.commit()
@@ -53,10 +53,10 @@ def update_user_role(
     user_id: uuid.UUID,
     payload: schemas.UserRoleUpdate,
     db: Session = Depends(get_db),
-    admin: models.User = Depends(require_role(models.UserRole.admin)),
+    approver: models.User = Depends(require_role(models.UserRole.approver)),
 ):
-    if user_id == admin.id:
-        # Otherwise the last admin could lock everyone out.
+    if user_id == approver.id:
+        # Otherwise the last approver could lock everyone out.
         raise HTTPException(status_code=409, detail="You can't change your own role")
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if user is None:

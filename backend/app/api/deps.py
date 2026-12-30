@@ -43,9 +43,9 @@ def require_document_access(*roles: models.UserRole):
     """Fetches the requested document, 404ing if it doesn't exist.
 
     If `roles` is given, the caller's role must be one of them (like
-    `require_role`). Regardless of `roles`, an `uploader` may only access
-    documents they own -- `reviewer`/`admin` are never ownership-restricted,
-    since reviewing other users' uploads is their job.
+    `require_role`). Regardless of `roles`, an `editor` may only access
+    documents they own: anyone can register as one, and these are identity
+    documents. Approvers can open every document.
     """
 
     def checker(
@@ -60,7 +60,7 @@ def require_document_access(*roles: models.UserRole):
         doc = db.query(models.Document).filter(models.Document.id == document_id).first()
         if doc is None:
             raise HTTPException(status_code=404, detail="Document not found")
-        if user.role == models.UserRole.uploader and doc.owner_id != user.id:
+        if user.role == models.UserRole.editor and doc.owner_id != user.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions"
             )

@@ -1,5 +1,12 @@
 import { useEffect, useState } from 'react'
-import { downloadDocument, errorText, getAudit, getPreviewImageUrl, getResult } from '../api'
+import {
+  downloadDocument,
+  errorText,
+  getAudit,
+  getOriginalImageUrl,
+  getPreviewImageUrl,
+  getResult,
+} from '../api'
 import { AUDIT_ACTIONS, formatTime } from '../workflow'
 import ApprovalPanel from './ApprovalPanel'
 import ChangeSummary from './ChangeSummary'
@@ -7,7 +14,7 @@ import { AlertIcon, DownloadIcon, FileTextIcon, InfoIcon } from './Icons'
 import ReviewTable from './ReviewTable'
 import StatusBadge from './StatusBadge'
 
-function ScanImage({ documentId, corrected, version, caption }) {
+function ScanImage({ documentId, corrected, version, caption, load = getPreviewImageUrl }) {
   const [url, setUrl] = useState(null)
   const [error, setError] = useState('')
 
@@ -16,7 +23,7 @@ function ScanImage({ documentId, corrected, version, caption }) {
     let current = true
     let objectUrl = null
     setError('')
-    getPreviewImageUrl(documentId, corrected)
+    load(documentId, corrected)
       .then((next) => {
         objectUrl = next
         if (current) setUrl(next)
@@ -27,7 +34,7 @@ function ScanImage({ documentId, corrected, version, caption }) {
       current = false
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [documentId, corrected, version])
+  }, [documentId, corrected, version, load])
 
   return (
     <figure className="preview-figure">
@@ -42,9 +49,11 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
   const [audit, setAudit] = useState([])
   const [version, setVersion] = useState(0)
   const [error, setError] = useState('')
+  const [showOriginal, setShowOriginal] = useState(false)
 
   useEffect(() => {
     let current = true
+    setShowOriginal(false)
     setResult(null)
     setError('')
     getResult(documentId)
@@ -105,6 +114,7 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
     )
   }
 
+  const unchecked = result.fields.filter((f) => f.flagged && !f.reviewed).length
   const reviewed = Boolean(result.submitted_at) || result.status === 'approved'
   const canDecide = result.allowed_actions.includes('approve')
 
@@ -140,21 +150,21 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
         <div className="stack">
           {alert}
           {result.status !== 'approved' && (
-            <p className="text-sm muted">Downloads are marked DRAFT until an admin approves.</p>
+            <p className="text-sm muted">Downloads are marked DRAFT until an approver signs off.</p>
           )}
           {result.review_note && (
             <p className="alert alert--info">
               <InfoIcon className="alert__icon" width={16} height={16} />
               <span>
-                <strong>Reviewer {result.submitted_by_email}:</strong> {result.review_note}
+                <strong>Note from {result.submitted_by_email}:</strong> {result.review_note}
               </span>
             </p>
           )}
-          {result.admin_comment && (
+          {result.approver_comment && (
             <p className={`alert alert--${result.status === 'approved' ? 'success' : 'warning'}`}>
               <InfoIcon className="alert__icon" width={16} height={16} />
               <span>
-                <strong>Admin {result.decided_by_email}:</strong> {result.admin_comment}
+                <strong>{result.decided_by_email}:</strong> {result.approver_comment}
               </span>
             </p>
           )}
@@ -167,10 +177,39 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
           <ScanImage documentId={documentId} corrected={false} version={0} caption="As scanned" />
           <ScanImage documentId={documentId} corrected version={version} caption="With corrections" />
         </div>
+        {result.cropped && (
+          <div className="stack crop-note">
+            <p className="text-sm muted">
+              The photo was cropped to the document. Check the full photo if something seems missing.{' '}
+              <button
+                type="button"
+                className="link-btn"
+                aria-expanded={showOriginal}
+                onClick={() => setShowOriginal(!showOriginal)}
+              >
+                {showOriginal ? 'Hide full photo' : 'Show full photo'}
+              </button>
+            </p>
+            {showOriginal && (
+              <ScanImage
+                documentId={documentId}
+                version={0}
+                caption="Full photo"
+                load={getOriginalImageUrl}
+              />
+            )}
+          </div>
+        )}
       </section>
 
       {reviewed && <ChangeSummary fields={result.fields} />}
-      {canDecide && <ApprovalPanel documentId={documentId} onUpdated={handleUpdated} />}
+      {canDecide && (
+        <ApprovalPanel
+          documentId={documentId}
+          unchecked={unchecked}
+          onUpdated={handleUpdated}
+        />
+      )}
 
       <ReviewTable
         key={documentId}

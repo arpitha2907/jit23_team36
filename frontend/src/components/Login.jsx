@@ -99,7 +99,7 @@ export default function Login({ onLoggedIn }) {
                 type="email"
                 inputMode="email"
                 autoComplete="email"
-                placeholder="reviewer@example.gov"
+                placeholder="you@example.gov"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 aria-invalid={error ? 'true' : undefined}
@@ -127,8 +127,7 @@ export default function Login({ onLoggedIn }) {
               />
               {isRegister && (
                 <p className="field__hint">
-                  At least 8 characters. New accounts can upload documents; an admin can make you a
-                  reviewer or admin.
+                  At least 8 characters. New accounts are editors; an approver can change your role.
                 </p>
               )}
             </div>
