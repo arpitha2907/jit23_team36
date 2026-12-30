@@ -37,6 +37,17 @@ class Settings(BaseSettings):
     # Empty = don't send the parameter (for models without reasoning).
     openai_reasoning_effort: str = os.getenv("OPENAI_REASONING_EFFORT", "low")
 
+    # Optional AI reading of handwritten pages. Off by default: it sends the
+    # whole page image to OpenAI, when an editor asks for it on a document.
+    handwriting_reader_enabled: bool = (
+        os.getenv("HANDWRITING_READER_ENABLED", "false").lower() == "true"
+    )
+    openai_vision_model: str = os.getenv("OPENAI_VISION_MODEL", "gpt-6.1-terra")
+    # A different model reads the page again to expose doubtful words.
+    openai_vision_check_model: str = os.getenv("OPENAI_VISION_CHECK_MODEL", "gpt-6-luna")
+    # Per editor. Anyone can register, and every page costs money.
+    handwriting_daily_limit: int = int(os.getenv("HANDWRITING_DAILY_LIMIT", "20"))
+
     upload_dir: str = os.getenv("UPLOAD_DIR", "./data/uploads")
     max_upload_size_mb: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", "15"))
 

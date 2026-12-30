@@ -41,6 +41,7 @@ class AuditAction(str, enum.Enum):
     submit = "submit"  # editor sent the document for approval
     request_changes = "request_changes"  # approver returned it
     approve = "approve"  # approver signed the document off
+    ai_read = "ai_read"  # editor sent the page to the AI reader
 
 
 class User(Base):
@@ -72,6 +73,7 @@ class Document(Base):
     page_matrix = Column(Text, nullable=True)
     deskew_angle = Column(Float, nullable=True)
     cropped = Column(Boolean, nullable=True)  # surroundings were cut away
+    read_by_ai = Column(Boolean, nullable=True)  # words have no position or confidence
 
     # Approval workflow (see services/review_workflow.py).
     submitted_by_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)

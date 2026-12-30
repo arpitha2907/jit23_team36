@@ -11,6 +11,7 @@ export const STATUS = {
 export const AUDIT_ACTIONS = {
   upload: 'Uploaded',
   process: 'Processed',
+  ai_read: 'Sent for reading',
   edit: 'Corrected',
   reject: 'Kept original',
   submit: 'Sent for approval',

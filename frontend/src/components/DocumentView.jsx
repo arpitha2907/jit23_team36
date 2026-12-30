@@ -11,6 +11,7 @@ import { AUDIT_ACTIONS, formatTime } from '../workflow'
 import ApprovalPanel from './ApprovalPanel'
 import ChangeSummary from './ChangeSummary'
 import { AlertIcon, DownloadIcon, FileTextIcon, InfoIcon } from './Icons'
+import ReadHandwriting from './ReadHandwriting'
 import ReviewTable from './ReviewTable'
 import StatusBadge from './StatusBadge'
 
@@ -48,6 +49,7 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
   const [result, setResult] = useState(null)
   const [audit, setAudit] = useState([])
   const [version, setVersion] = useState(0)
+  const [reading, setReading] = useState(0) // a new reading starts a fresh review
   const [error, setError] = useState('')
   const [showOriginal, setShowOriginal] = useState(false)
 
@@ -136,10 +138,16 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
           <div className="results-header__aside">
             <StatusBadge status={result.status} />
             <div className="btn-row">
-              <button type="button" className="btn btn--sm" onClick={() => handleDownload('image')}>
-                <DownloadIcon width={15} height={15} />
-                Image
-              </button>
+              {!result.read_by_ai && (
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => handleDownload('image')}
+                >
+                  <DownloadIcon width={15} height={15} />
+                  Image
+                </button>
+              )}
               <button type="button" className="btn btn--sm" onClick={() => handleDownload('text')}>
                 <FileTextIcon width={15} height={15} />
                 Text
@@ -171,11 +179,33 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
         </div>
       </section>
 
+      <ReadHandwriting
+        key={`ai-${documentId}`}
+        result={result}
+        onUpdated={(updated) => {
+          onUnsavedChange(false)
+          setReading((n) => n + 1)
+          handleUpdated(updated)
+        }}
+      />
+
       <section className="card" aria-labelledby="compare-heading">
         <h2 id="compare-heading">Compare</h2>
         <div className="compare">
           <ScanImage documentId={documentId} corrected={false} version={0} caption="As scanned" />
-          <ScanImage documentId={documentId} corrected version={version} caption="With corrections" />
+          {result.read_by_ai ? (
+            <figure className="preview-figure">
+              <figcaption className="text-sm">Text on the page</figcaption>
+              <p className="prose-box">{result.corrected_text ?? result.raw_text}</p>
+            </figure>
+          ) : (
+            <ScanImage
+              documentId={documentId}
+              corrected
+              version={version}
+              caption="With corrections"
+            />
+          )}
         </div>
         {result.cropped && (
           <div className="stack crop-note">
@@ -212,16 +242,18 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
       )}
 
       <ReviewTable
-        key={documentId}
+        key={`${documentId}-${reading}`}
         result={result}
         onUpdated={handleUpdated}
         onUnsavedChange={onUnsavedChange}
       />
 
-      <section className="card" aria-labelledby="text-heading">
-        <h2 id="text-heading">Document text</h2>
-        <p className="prose-box">{result.corrected_text ?? result.raw_text}</p>
-      </section>
+      {!result.read_by_ai && (
+        <section className="card" aria-labelledby="text-heading">
+          <h2 id="text-heading">Document text</h2>
+          <p className="prose-box">{result.corrected_text ?? result.raw_text}</p>
+        </section>
+      )}
 
       <section className="card" aria-labelledby="audit-heading">
         <h2 id="audit-heading">Audit trail</h2>

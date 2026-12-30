@@ -99,11 +99,33 @@ noise) the local candidates are hidden too. An editor still decides on every
 change. `OPENAI_REASONING_EFFORT` (default `low`) trades suggestion
 quality for speed; leave it empty for models without reasoning.
 
-This is the only feature that sends document text off the machine. Only
+This feature sends document text off the machine. Only
 flagged words and the OCR line they sit on are sent, with every digit masked
 as `#`, so ID numbers, dates and PIN codes never leave the server (they keep
 using the deterministic digit fixes). If the call fails or the feature is
 off, suggestions fall back to the local models.
+
+### Optional: AI reading of handwritten pages
+
+Tesseract reads print, not handwriting. When its average confidence on a page
+is below 70 the document shows a warning. With
+`HANDWRITING_READER_ENABLED=true` and `OPENAI_API_KEY`, the editor can then
+choose **Read handwriting**:
+
+1. `OPENAI_VISION_MODEL` (default `gpt-6.1-terra`) transcribes the page.
+2. `OPENAI_VISION_CHECK_MODEL` (default `gpt-6-luna`) reads it independently.
+3. Words the two disagree on, and values that break their field's rules, are
+   flagged. The usual review and approval follow.
+
+**This sends the image of the whole page to OpenAI, including names and ID
+numbers.** It is off by default, never runs by itself, asks the editor to
+confirm each time and is recorded in the audit trail. Each editor can read
+`HANDWRITING_DAILY_LIMIT` (default 20) pages a day.
+
+Limits: mistakes that both models make are not flagged, so every line needs
+checking. Words have no position on the page, so the result downloads as text
+only. It has only been tested on three generated pages in handwriting-style
+fonts, which are far easier than real handwriting.
 
 ## Multilingual OCR
 

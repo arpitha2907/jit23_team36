@@ -6,9 +6,12 @@ import pytest
 from sqlalchemy import create_engine, text
 
 from app import manage
+from app.api.routes import documents
+from app.core.config import settings
 from app.core.security import hash_password
 from app.db import models
 from app.db.database import initialize_schema
+from app.services import handwriting
 from app.services.accounts import AmbiguousEmail
 
 PASSWORD = "correct-horse"
@@ -364,3 +367,101 @@ def test_database_from_the_first_release_is_upgraded(engine):
         old.dispose()
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             conn.execute(text(f"DROP DATABASE IF EXISTS {name}"))
+
+
+@pytest.fixture()
+def ai_reader(monkeypatch):
+    """Turns the reader on with a canned answer; returns the calls made."""
+    calls = []
+
+    def read_page(page, doc_type):
+        calls.append(page)
+        return {
+            "raw_text": "Copy of",
+            "fields": [
+                {
+                    "token": token, "index": i, "line_index": 0, "ocr_confidence": None,
+                    "rule_flag": False, "nlp_flag": False, "ml_surprisal": None,
+                    "fused_error_score": score, "suggestions": [], "left": None, "top": None,
+                    "width": None, "height": None, "field_label": None, "is_label_token": False,
+                }
+                for i, (token, score) in enumerate([("Copy", 0.0), ("of", 0.5)])
+            ],
+        }
+
+    monkeypatch.setattr(settings, "handwriting_reader_enabled", True)
+    monkeypatch.setattr(settings, "openai_api_key", "sk-test")
+    monkeypatch.setattr(documents, "_render", lambda doc, corrected=True: b"page")
+    monkeypatch.setattr(handwriting, "read_page", read_page)
+    return calls
+
+
+def test_ai_reading_replaces_the_words(client, sign_in, document, ai_reader):
+    owner = document["owner"]
+    _correct(client, document, owner, 0, "Name:")
+    resp = _act(client, document, owner, "read-with-ai")
+    assert resp.status_code == 200, resp.text
+    result = resp.json()
+    assert [f["token"] for f in result["fields"]] == ["Copy", "of"]
+    assert result["read_by_ai"] and not result["low_confidence"]
+    assert result["corrected_text"] is None and result["raw_text"] == "Copy of"
+
+    url = f"/documents/{document['id']}"
+    actions = [a["action"] for a in client.get(f"{url}/audit", headers=owner["headers"]).json()]
+    assert actions == ["edit", "ai_read", "process"]
+    # Corrections can't be drawn without positions, so no "corrected" image.
+    assert client.get(f"{url}/download/image", headers=owner["headers"]).status_code == 409
+    assert client.get(f"{url}/download/text", headers=owner["headers"]).text == "Copy of"
+
+    # The rest of the workflow carries on as usual.
+    flagged = {"id": document["id"], "fields": [f["id"] for f in result["fields"]]}
+    assert _correct(client, flagged, owner, 1, "OF").json()["corrected_text"] == "Copy OF"
+    assert _act(client, document, owner, "submit").status_code == 200
+    assert _act(client, document, owner, "read-with-ai").status_code == 409
+
+
+def test_page_is_only_sent_for_its_editor_when_enabled(
+    client, sign_in, document, ai_reader, monkeypatch
+):
+    assert _act(client, document, sign_in("editor"), "read-with-ai").status_code in (403, 404)
+    assert _act(client, document, sign_in("approver"), "read-with-ai").status_code == 403
+    monkeypatch.setattr(settings, "handwriting_reader_enabled", False)
+    assert _act(client, document, document["owner"], "read-with-ai").status_code == 409
+    assert ai_reader == []
+
+
+def test_ai_reading_has_a_daily_limit(client, document, ai_reader, monkeypatch):
+    monkeypatch.setattr(settings, "handwriting_daily_limit", 1)
+    assert _act(client, document, document["owner"], "read-with-ai").status_code == 200
+    assert _act(client, document, document["owner"], "read-with-ai").status_code == 429
+    assert len(ai_reader) == 1
+
+
+def test_failed_ai_reading_changes_nothing_but_is_on_record(
+    client, document, ai_reader, monkeypatch
+):
+    def fail(page, doc_type):
+        raise handwriting.ReadingFailed("try later")
+
+    monkeypatch.setattr(handwriting, "read_page", fail)
+    owner = document["owner"]
+    resp = _act(client, document, owner, "read-with-ai")
+    assert (resp.status_code, resp.json()["detail"]) == (502, "try later")
+    url = f"/documents/{document['id']}"
+    result = client.get(f"{url}/result", headers=owner["headers"]).json()
+    assert [f["id"] for f in result["fields"]] == document["fields"]
+    audit = client.get(f"{url}/audit", headers=owner["headers"]).json()
+    assert [a["action"] for a in audit] == ["ai_read"]
+
+
+@pytest.mark.parametrize("confidence, warned", [(30.0, True), (69.0, True), (90.0, False)])
+def test_low_confidence_warning(client, db_session, document, confidence, warned):
+    doc = db_session.get(models.Document, uuid.UUID(document["id"]))
+    doc.raw_ocr_text = "text"
+    for field in doc.fields:
+        field.ocr_confidence = confidence
+    db_session.commit()
+    result = client.get(
+        f"/documents/{document['id']}/result", headers=document["owner"]["headers"]
+    ).json()
+    assert result["low_confidence"] is warned

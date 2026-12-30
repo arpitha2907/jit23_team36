@@ -116,6 +116,10 @@ class DocumentResult(BaseModel):
     image_width: Optional[int] = None
     image_height: Optional[int] = None
     cropped: bool = False
+    read_by_ai: bool = False
+    # The OCR was unsure of the page as a whole, e.g. because it is handwritten.
+    low_confidence: bool = False
+    can_read_with_ai: bool = False
     fields: List[FieldResult]
 
 

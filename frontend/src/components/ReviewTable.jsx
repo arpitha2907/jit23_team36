@@ -191,7 +191,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                     </td>
                     <td role="cell" data-label="OCR conf.">
                       <span className="mono text-sm">
-                        {f.ocr_confidence >= 0 ? `${f.ocr_confidence.toFixed(0)}%` : '—'}
+                        {f.ocr_confidence !== null && f.ocr_confidence >= 0 ? `${f.ocr_confidence.toFixed(0)}%` : '—'}
                       </span>
                     </td>
                     <td role="cell" data-label="Error score">
