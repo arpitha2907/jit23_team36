@@ -479,3 +479,15 @@ def test_low_confidence_warning(client, db_session, document, confidence, warned
         f"/documents/{document['id']}/result", headers=document["owner"]["headers"]
     ).json()
     assert result["low_confidence"] is warned
+
+
+@pytest.mark.parametrize("value", ["\u200b", "\u2800", "\u3164", "\u0301", "e" + "\u0301" * 9])
+def test_invisible_or_abusive_corrections_are_refused(client, document, value):
+    assert _correct(client, document, document["owner"], 0, value).status_code == 422
+
+
+@pytest.mark.parametrize("value", ["క్ష్మి", "क्\u200dष", "می\u200cخواهم", "ക്ഷ്ത്ര്യ", "₹"])
+def test_real_words_in_any_script_are_accepted(client, document, value):
+    result = _correct(client, document, document["owner"], 0, value)
+    assert result.status_code == 200
+    assert result.json()["fields"][0]["accepted_correction"] == value

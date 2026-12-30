@@ -171,3 +171,20 @@ def test_every_supported_script_has_a_font(word):
     font = ImageFont.truetype(f"{render_preview._NOTO}{family}-Regular.ttf", 40)
     missing = bytes(font.getmask("\U000F0000"))
     assert all(bytes(font.getmask(ch)) != missing for ch in word)
+
+
+@needs_font
+def test_erased_word_is_marked_even_if_nothing_is_drawn():
+    base, (box,) = _scan_with_words("Ramesh")
+    assert _marks(_render(base, box, "\u200b")).sum() > box["width"] * 0.7
+
+
+@needs_font
+def test_only_the_part_on_the_page_is_rasterized():
+    canvas = Image.new("RGB", (400, 80))
+    font = render_preview._get_font(300)
+    coverage, (x0, y0, x1, y1) = render_preview._text_coverage(
+        canvas, "e" + "\u0301" * 400 + "m" * 400, font, 1.0, 20, 60, 0
+    )
+    assert coverage.shape == (y1 - y0, x1 - x0)
+    assert (x0, y0) >= (0, 0) and x1 <= 400 and y1 <= 80
