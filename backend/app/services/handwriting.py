@@ -29,6 +29,9 @@ _UNREADABLE = "[?]"
 # Above the review threshold, below a value that breaks its field's format.
 _DOUBTFUL_SCORE = 0.5
 _MAX_SUGGESTED_WORDS = 6
+# A dense page has about 600 words. Comparing gets much slower with length, and
+# a page can be drawn to make the models repeat themselves endlessly.
+_MAX_WORDS = 1000
 
 _PROMPT = """Transcribe this handwritten or poorly scanned Indian government document
 exactly as written, line by line, top to bottom. Keep each word in its original
@@ -142,6 +145,8 @@ def read_page(page_png: bytes, doc_type: str | None = None) -> dict:
             f"The handwriting reader didn't answer properly ({type(exc).__name__}). "
             "Nothing was changed; try again later."
         ) from exc
+    if max(sum(map(len, first)), sum(map(len, second))) > _MAX_WORDS:
+        raise ReadingFailed("The page has too much text to read. Nothing was changed.")
     if not first:
         raise ReadingFailed("The handwriting reader found no text. Nothing was changed.")
 

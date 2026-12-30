@@ -437,6 +437,20 @@ def test_ai_reading_has_a_daily_limit(client, document, ai_reader, monkeypatch):
     assert len(ai_reader) == 1
 
 
+def test_new_accounts_do_not_get_around_the_limit(
+    client, db_session, sign_in, document, ai_reader, monkeypatch
+):
+    used = db_session.query(models.AuditLog).filter_by(action=models.AuditAction.ai_read).count()
+    monkeypatch.setattr(settings, "handwriting_daily_limit_total", used + 1)
+    assert _act(client, document, document["owner"], "read-with-ai").status_code == 200
+    second = sign_in("editor")
+    doc = db_session.get(models.Document, uuid.UUID(document["id"]))
+    doc.owner_id = uuid.UUID(second["id"])
+    db_session.commit()
+    assert _act(client, document, second, "read-with-ai").status_code == 429
+    assert len(ai_reader) == 1
+
+
 def test_failed_ai_reading_changes_nothing_but_is_on_record(
     client, document, ai_reader, monkeypatch
 ):

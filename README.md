@@ -120,7 +120,8 @@ choose **Read handwriting**:
 **This sends the image of the whole page to OpenAI, including names and ID
 numbers.** It is off by default, never runs by itself, asks the editor to
 confirm each time and is recorded in the audit trail. Each editor can read
-`HANDWRITING_DAILY_LIMIT` (default 20) pages a day.
+`HANDWRITING_DAILY_LIMIT` (default 20) pages a day, and all editors together
+`HANDWRITING_DAILY_LIMIT_TOTAL` (default 100).
 
 Limits: mistakes that both models make are not flagged, so every line needs
 checking. Words have no position on the page, so the result downloads as text
