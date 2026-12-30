@@ -1,4 +1,5 @@
 import enum
+import unicodedata
 import uuid
 from datetime import datetime
 from typing import List, Optional
@@ -123,6 +124,25 @@ class DocumentResult(BaseModel):
     fields: List[FieldResult]
 
 
+# Characters that count as letters or symbols but print as nothing.
+_BLANK_GLYPHS = "\u115f\u1160\u2800\u3164\uffa0"
+# Real words, in any script, stack at most a few marks on one letter.
+_MAX_STACKED_MARKS = 8
+
+
+def _is_visible(ch: str) -> bool:
+    return unicodedata.category(ch)[0] not in "CZM" and ch not in _BLANK_GLYPHS
+
+
+def _has_mark_pile(text: str) -> bool:
+    run = 0
+    for ch in text:
+        run = run + 1 if unicodedata.category(ch) in ("Mn", "Me") else 0
+        if run > _MAX_STACKED_MARKS:
+            return True
+    return False
+
+
 class CorrectionDecision(BaseModel):
     """accept=True replaces the word with corrected_value; accept=False
     confirms the OCR text is right as it is."""
@@ -137,6 +157,11 @@ class CorrectionDecision(BaseModel):
             self.corrected_value = " ".join(self.corrected_value.split())
         if self.accept and not self.corrected_value:
             raise ValueError("corrected_value is required when accept is true")
+        if self.accept and not any(map(_is_visible, self.corrected_value)):
+            # It would silently blank out a word on the scan.
+            raise ValueError("The correction has no visible characters")
+        if self.accept and _has_mark_pile(self.corrected_value):
+            raise ValueError("The correction has too many accents on one letter")
         return self
 
 

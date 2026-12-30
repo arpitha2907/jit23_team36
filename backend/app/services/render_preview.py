@@ -400,6 +400,9 @@ def _text_coverage(canvas, text, font, squeeze, left, baseline, grow):
     where it will be drawn, plus the patch's canvas box (None if offscreen)."""
     margin = 3 * int(np.ceil(max(_BLUR_SIGMAS))) + 2 + grow
     tx0, ty0, tx1, ty1 = font.getbbox(text, anchor="ls")
+    # Only rasterize what can land on the page, however large the text is.
+    ty0, ty1 = max(ty0, -baseline - margin), min(ty1, canvas.height - baseline + margin)
+    tx1 = min(tx1, tx0 + (canvas.width - left + margin) / squeeze)
     layer = Image.new("L", (max(int(tx1 - tx0), 1), max(int(ty1 - ty0), 1)), 0)
     ImageDraw.Draw(layer).text((-tx0, -ty0), text, fill=255, font=font, anchor="ls")
     if squeeze < 1:
@@ -415,6 +418,15 @@ def _text_coverage(canvas, text, font, squeeze, left, baseline, grow):
     if x1 <= x0 or y1 <= y0:
         return None, None
     return coverage[y0 - py0 : y1 - py0, x0 - px0 : x1 - px0], (x0, y0, x1, y1)
+
+
+def _mark(canvas, draw, m: dict, left: int, right: int, lowest: int) -> None:
+    """Underline a change below its `lowest` ink. Every erased word gets this,
+    even if nothing visible was drawn in its place."""
+    thickness = max(1, round(m["body_h"] / 14))
+    y = max(m["baseline"] + round(m["body_h"] * 0.2), lowest + 1 + 2 * thickness)
+    y = max(min(y, canvas.height - thickness), 0)
+    draw.rectangle((left, y, max(right, left), y + thickness - 1), fill=_MARK_COLOR)
 
 
 def _draw_word(
@@ -436,6 +448,7 @@ def _draw_word(
         )
         coverage, patch = _text_coverage(canvas, text, font, squeeze, left, baseline, grow)
         if coverage is None:
+            _mark(canvas, draw, m, left, right - 1, baseline)
             return
         penalty = _STROKE_WEIGHTS.index((bold, grow)) * _HEAVIER_WEIGHT_PENALTY
         for sigma in _BLUR_SIGMAS:
@@ -459,13 +472,10 @@ def _draw_word(
     canvas.paste(Image.fromarray(np.clip(composed, 0, 255).astype(np.uint8)), (x0, y0))
     inked = np.where((alpha[..., 0] >= 0.5).any(axis=0))[0]
     if len(inked):
-        thickness = max(1, round(m["body_h"] / 14))
         lowest = y0 + int(np.where((alpha[..., 0] >= 0.5).any(axis=1))[0][-1])
-        y = max(baseline + round(m["body_h"] * 0.2), lowest + 1 + 2 * thickness)
-        y = min(y, canvas.height - thickness)
-        draw.rectangle(
-            (x0 + int(inked[0]), y, x0 + int(inked[-1]), y + thickness - 1), fill=_MARK_COLOR
-        )
+        _mark(canvas, draw, m, x0 + int(inked[0]), x0 + int(inked[-1]), lowest)
+    else:
+        _mark(canvas, draw, m, left, right - 1, baseline)
 
 
 def render_layout_image(
