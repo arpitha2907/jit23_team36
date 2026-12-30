@@ -130,6 +130,15 @@ _BLANK_GLYPHS = "\u115f\u1160\u2800\u3164\uffa0"
 _MAX_STACKED_MARKS = 8
 
 
+# Needed inside words in Indian scripts, Urdu and Persian. Other invisible
+# characters can hide text or make it read in a different order.
+_JOINERS = "\u200c\u200d"
+
+
+def _is_hidden_control(ch: str) -> bool:
+    return unicodedata.category(ch)[0] == "C" and ch not in _JOINERS
+
+
 def _is_visible(ch: str) -> bool:
     return unicodedata.category(ch)[0] not in "CZM" and ch not in _BLANK_GLYPHS
 
@@ -137,6 +146,8 @@ def _is_visible(ch: str) -> bool:
 def _has_mark_pile(text: str) -> bool:
     run = 0
     for ch in text:
+        if ch in _JOINERS:
+            continue  # invisible, so marks on either side still pile up
         run = run + 1 if unicodedata.category(ch) in ("Mn", "Me") else 0
         if run > _MAX_STACKED_MARKS:
             return True
@@ -157,6 +168,8 @@ class CorrectionDecision(BaseModel):
             self.corrected_value = " ".join(self.corrected_value.split())
         if self.accept and not self.corrected_value:
             raise ValueError("corrected_value is required when accept is true")
+        if self.accept and any(map(_is_hidden_control, self.corrected_value)):
+            raise ValueError("The correction contains hidden characters; type it instead of pasting")
         if self.accept and not any(map(_is_visible, self.corrected_value)):
             # It would silently blank out a word on the scan.
             raise ValueError("The correction has no visible characters")

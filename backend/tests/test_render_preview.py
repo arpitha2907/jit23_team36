@@ -180,11 +180,13 @@ def test_erased_word_is_marked_even_if_nothing_is_drawn():
 
 
 @needs_font
-def test_only_the_part_on_the_page_is_rasterized():
+def test_text_is_clipped_to_the_page_and_freak_sizes_are_not_drawn():
     canvas = Image.new("RGB", (400, 80))
-    font = render_preview._get_font(300)
+    font = render_preview._get_font(100)
     coverage, (x0, y0, x1, y1) = render_preview._text_coverage(
-        canvas, "e" + "\u0301" * 400 + "m" * 400, font, 1.0, 20, 60, 0
+        canvas, "m" * 20, font, 1.0, 20, 60, 0
     )
     assert coverage.shape == (y1 - y0, x1 - x0)
     assert (x0, y0) >= (0, 0) and x1 <= 400 and y1 <= 80
+    piled = "e" + "\u0301" * 400 + "m" * 400
+    assert render_preview._text_coverage(canvas, piled, font, 1.0, 20, 60, 0) == (None, None)

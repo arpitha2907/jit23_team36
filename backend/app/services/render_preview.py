@@ -400,7 +400,9 @@ def _text_coverage(canvas, text, font, squeeze, left, baseline, grow):
     where it will be drawn, plus the patch's canvas box (None if offscreen)."""
     margin = 3 * int(np.ceil(max(_BLUR_SIGMAS))) + 2 + grow
     tx0, ty0, tx1, ty1 = font.getbbox(text, anchor="ls")
-    # Only rasterize what can land on the page, however large the text is.
+    # Pillow draws the whole text before clipping it, so refuse freak sizes.
+    if (tx1 - tx0) * (ty1 - ty0) > max(4 * canvas.width * canvas.height, 1_000_000):
+        return None, None
     ty0, ty1 = max(ty0, -baseline - margin), min(ty1, canvas.height - baseline + margin)
     tx1 = min(tx1, tx0 + (canvas.width - left + margin) / squeeze)
     layer = Image.new("L", (max(int(tx1 - tx0), 1), max(int(ty1 - ty0), 1)), 0)

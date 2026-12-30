@@ -38,6 +38,7 @@ _MAX_DOCUMENT_AREA = 0.92  # more than this is a scan of the page itself
 # Colour distance (CIELAB) between the document and what surrounds it. A box
 # printed on a page has the same paper on both sides and must not be cropped.
 _MIN_SURROUND_CONTRAST = 14
+_MAX_QR_AREA = 0.3  # of the outline; more means it is the code, not a document
 
 
 @dataclass
@@ -151,6 +152,19 @@ def _stands_out(lab: np.ndarray, corners: np.ndarray) -> bool:
     return True
 
 
+def _is_qr_code(img: np.ndarray, corners: np.ndarray) -> bool:
+    """True if the outline holds little but a QR code. Its white square looks
+    just like a sheet of paper on a card."""
+    size, margin = 600, 60  # the detector needs some white around the code
+    square = np.float32([[0, 0], [size, 0], [size, size], [0, size]])
+    inside = _warp(img, cv2.getPerspectiveTransform(corners.astype(np.float32), square), (size, size))
+    inside = cv2.copyMakeBorder(
+        inside, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+    )
+    found, code = cv2.QRCodeDetector().detect(inside)
+    return bool(found) and cv2.contourArea(code.astype(np.float32)) > _MAX_QR_AREA * size**2
+
+
 def find_document(img: np.ndarray) -> np.ndarray | None:
     """Corners (top-left first, clockwise) of the card or sheet in a photo, or
     None when the image already is the page or no clear outline exists."""
@@ -184,7 +198,9 @@ def find_document(img: np.ndarray) -> np.ndarray | None:
             if len(quad) != 4 or cv2.contourArea(quad) < 0.93 * area or area < 0.8 * box_area:
                 continue
             corners = quad.reshape(4, 2).astype(np.float32)
-            if _stands_out(lab.astype(np.float32), corners):
+            if _stands_out(lab.astype(np.float32), corners) and not _is_qr_code(
+                img, corners / scale
+            ):
                 best_area, best = area, corners
     if best is None:
         return None
@@ -204,10 +220,11 @@ def _page_size(width: float, height: float) -> tuple[int, int]:
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
-def preprocess_image(path: str) -> Page:
-    """Find the document, flatten and enlarge it, level it, clean it up."""
+def preprocess_image(path: str, crop: bool = True) -> Page:
+    """Find the document, flatten and enlarge it, level it, clean it up.
+    With crop=False the whole photo is kept."""
     img = load_image(path)
-    corners = find_document(img)
+    corners = find_document(img) if crop else None
     if corners is None:
         height, width = img.shape[:2]
         size = _page_size(width, height)
