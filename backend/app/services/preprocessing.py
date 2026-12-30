@@ -5,10 +5,15 @@ levelled; small text is enlarged and shadows are evened out. All geometry is
 one 3x3 matrix, saved with the document, because OCR word boxes are relative
 to the resulting page.
 """
+import io
+import math
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from PIL import Image
+
+from app import MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE
 
 _SKEW_WORK_SIZE = 1000  # px; plenty to see text lines, and quick to rotate
 _MAX_SKEW = 15.0
@@ -23,6 +28,9 @@ _MIN_CONTRAST = 30
 _MIN_PAGE_WIDTH = 1800
 _MAX_PAGE_WIDTH = 2600
 _MAX_ENLARGEMENT = 3.0
+# A small file can unpack to a huge image, so both the upload and the page
+# made from it are capped. An A4 page at full width is about 10 megapixels.
+_MAX_PAGE_PIXELS = 16_000_000
 
 _EDGE_WORK_SIZE = 800
 _MIN_DOCUMENT_AREA = 0.12  # of the photo
@@ -37,6 +45,23 @@ class Page:
     image: np.ndarray  # grayscale, ready for OCR
     matrix: list[list[float]]  # original photo -> this page
     cropped: bool  # True if surroundings were cut away
+
+
+def check_dimensions(image_bytes: bytes) -> None:
+    """Reject an image that is too large to process, from its header alone.
+    Raises ValueError with a message for the person uploading."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            width, height = img.size
+    except Image.DecompressionBombError:
+        width = height = MAX_IMAGE_SIDE + 1
+    except Exception as exc:  # Pillow raises many types for damaged headers
+        raise ValueError("The image is damaged and can't be read") from exc
+    if max(width, height) > MAX_IMAGE_SIDE or width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(
+            f"The image is too large; the limit is {MAX_IMAGE_PIXELS // 1_000_000} "
+            f"megapixels and {MAX_IMAGE_SIDE:,} pixels per side"
+        )
 
 
 def load_image(path: str) -> np.ndarray:
@@ -168,10 +193,15 @@ def find_document(img: np.ndarray) -> np.ndarray | None:
     return np.roll(best, -int(np.argmin(best.sum(axis=1))), axis=0) / scale
 
 
-def _page_scale(width: float) -> float:
+def _page_size(width: float, height: float) -> tuple[int, int]:
     if width > _MAX_PAGE_WIDTH:
-        return _MAX_PAGE_WIDTH / width
-    return min(max(1.0, _MIN_PAGE_WIDTH / width), _MAX_ENLARGEMENT)
+        scale = _MAX_PAGE_WIDTH / width
+    else:
+        scale = min(max(1.0, _MIN_PAGE_WIDTH / width), _MAX_ENLARGEMENT)
+    scale = min(
+        scale, MAX_IMAGE_SIDE / max(width, height), math.sqrt(_MAX_PAGE_PIXELS / (width * height))
+    )
+    return max(1, round(width * scale)), max(1, round(height * scale))
 
 
 def preprocess_image(path: str) -> Page:
@@ -180,15 +210,13 @@ def preprocess_image(path: str) -> Page:
     corners = find_document(img)
     if corners is None:
         height, width = img.shape[:2]
-        scale = _page_scale(width)
-        size = (round(width * scale), round(height * scale))
+        size = _page_size(width, height)
         matrix = np.diag([size[0] / width, size[1] / height, 1.0])
     else:
         top_left, top_right, bottom_right, bottom_left = corners
         width = max(np.linalg.norm(top_right - top_left), np.linalg.norm(bottom_right - bottom_left))
         height = max(np.linalg.norm(bottom_left - top_left), np.linalg.norm(bottom_right - top_right))
-        scale = _page_scale(width)
-        size = (round(width * scale), round(height * scale))
+        size = _page_size(width, height)
         w, h = size
         matrix = cv2.getPerspectiveTransform(
             corners.astype(np.float32), np.float32([[0, 0], [w, 0], [w, h], [0, h]])
