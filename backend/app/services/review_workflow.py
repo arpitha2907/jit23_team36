@@ -134,6 +134,10 @@ def submit(db: Session, doc, user, note: str | None) -> None:
     unchecked = sum(is_flagged(f) and not f.reviewed for f in doc.fields)
     if unchecked and not any(f.reviewed for f in doc.fields):
         raise WorkflowError("Check at least one flagged word before sending this for approval")
+    if doc.submitted_by_id != user.id:
+        # The last decision answered someone else's submission, so its comment
+        # may not be for this person. The audit trail keeps it.
+        doc.decided_by_id = doc.decided_at = doc.approver_comment = None
     doc.status = Status.pending_approval
     doc.submitted_by_id = user.id
     doc.submitted_at = datetime.utcnow()

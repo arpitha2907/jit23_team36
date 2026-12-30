@@ -109,3 +109,11 @@ def test_long_images_do_not_grow_without_limit(width, height):
 
 def test_ordinary_page_size_is_unaffected_by_the_limit():
     assert preprocessing._page_size(2480, 3508) == (2480, 3508)
+
+
+def test_opencv_itself_refuses_oversized_images(tmp_path):
+    """Pillow's reading of the header can't be relied on alone."""
+    path = tmp_path / "huge.png"
+    path.write_bytes(_png(9000, 8000))
+    with pytest.raises(cv2.error, match="MAX_IMAGE_PIXELS"):
+        preprocessing.load_image(str(path))

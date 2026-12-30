@@ -223,8 +223,9 @@ def test_owner_does_not_see_notes_from_when_staff_submitted(
     assert "secret" not in seen(owner)
     assert seen(approver).count("secret") == 4
 
-    # Once the owner submits, the conversation is theirs.
-    _submitted(client, document, owner)
+    # Once the owner submits, the conversation is theirs, but not the old one.
+    assert "secret" not in _submitted(client, document, owner).text
+    assert "secret" not in seen(owner)
     _act(client, document, approver, "request-changes", {"comment": "fix the name"})
     assert "secret" not in seen(owner)
     assert seen(owner).count("fix the name") == 2

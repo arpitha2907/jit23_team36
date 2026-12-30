@@ -13,6 +13,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from app import MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE
+
 _SKEW_WORK_SIZE = 1000  # px; plenty to see text lines, and quick to rotate
 _MAX_SKEW = 15.0
 # Leave a page alone when it is nearly level or the gain isn't clear-cut:
@@ -28,9 +30,7 @@ _MAX_PAGE_WIDTH = 2600
 _MAX_ENLARGEMENT = 3.0
 # A small file can unpack to a huge image, so both the upload and the page
 # made from it are capped. An A4 page at full width is about 10 megapixels.
-_MAX_UPLOAD_PIXELS = 64_000_000
 _MAX_PAGE_PIXELS = 16_000_000
-_MAX_SIDE = 20_000  # OpenCV can't warp images past 32,767
 
 _EDGE_WORK_SIZE = 800
 _MIN_DOCUMENT_AREA = 0.12  # of the photo
@@ -54,13 +54,13 @@ def check_dimensions(image_bytes: bytes) -> None:
         with Image.open(io.BytesIO(image_bytes)) as img:
             width, height = img.size
     except Image.DecompressionBombError:
-        width = height = _MAX_SIDE + 1
+        width = height = MAX_IMAGE_SIDE + 1
     except Exception as exc:  # Pillow raises many types for damaged headers
         raise ValueError("The image is damaged and can't be read") from exc
-    if max(width, height) > _MAX_SIDE or width * height > _MAX_UPLOAD_PIXELS:
+    if max(width, height) > MAX_IMAGE_SIDE or width * height > MAX_IMAGE_PIXELS:
         raise ValueError(
-            f"The image is too large; the limit is {_MAX_UPLOAD_PIXELS // 1_000_000} "
-            f"megapixels and {_MAX_SIDE:,} pixels per side"
+            f"The image is too large; the limit is {MAX_IMAGE_PIXELS // 1_000_000} "
+            f"megapixels and {MAX_IMAGE_SIDE:,} pixels per side"
         )
 
 
@@ -199,7 +199,7 @@ def _page_size(width: float, height: float) -> tuple[int, int]:
     else:
         scale = min(max(1.0, _MIN_PAGE_WIDTH / width), _MAX_ENLARGEMENT)
     scale = min(
-        scale, _MAX_SIDE / max(width, height), math.sqrt(_MAX_PAGE_PIXELS / (width * height))
+        scale, MAX_IMAGE_SIDE / max(width, height), math.sqrt(_MAX_PAGE_PIXELS / (width * height))
     )
     return max(1, round(width * scale)), max(1, round(height * scale))
 
