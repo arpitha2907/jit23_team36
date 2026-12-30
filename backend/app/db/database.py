@@ -15,6 +15,7 @@ _ADDED_COLUMNS = (
     ("documents", "deskew_angle", "DOUBLE PRECISION"),
     ("documents", "page_matrix", "TEXT"),
     ("documents", "cropped", "BOOLEAN"),
+    ("documents", "read_by_ai", "BOOLEAN"),
     ("documents", "submitted_by_id", "UUID REFERENCES users(id)"),
     ("documents", "submitted_at", "TIMESTAMP"),
     ("documents", "review_note", "TEXT"),
@@ -30,6 +31,7 @@ _ADDED_ENUM_VALUES = (
     ("documentstatus", "changes_requested"),
     ("auditaction", "submit"),
     ("auditaction", "request_changes"),
+    ("auditaction", "ai_read"),
     ("userrole", "editor"),
     ("userrole", "approver"),
 )

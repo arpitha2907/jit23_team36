@@ -107,6 +107,11 @@ export async function getOriginalImageUrl(id) {
   return URL.createObjectURL(response.data)
 }
 
+export async function readHandwriting(id) {
+  const { data } = await client.post(`/documents/${id}/read-with-ai`)
+  return data
+}
+
 export async function submitForApproval(id, note) {
   const { data } = await client.post(`/documents/${id}/submit`, { note })
   return data

@@ -70,7 +70,7 @@ def allowed_actions(doc: models.Document, user: models.User) -> list[str]:
     return []
 
 
-def _require(doc: models.Document, user: models.User, action: str) -> None:
+def require(doc: models.Document, user: models.User, action: str) -> None:
     if action in allowed_actions(doc, user):
         return
     needed = Role.editor if action in {"correct", "submit"} else Role.approver
@@ -104,7 +104,7 @@ def build_corrected_text(doc: models.Document) -> str:
 
 
 def apply_corrections(db: Session, doc, user, decisions) -> None:
-    _require(doc, user, "correct")
+    require(doc, user, "correct")
     fields = {f.id: f for f in doc.fields}
     unknown = [str(d.field_id) for d in decisions if d.field_id not in fields]
     if unknown:
@@ -129,8 +129,21 @@ def apply_corrections(db: Session, doc, user, decisions) -> None:
     doc.corrected_text = build_corrected_text(doc)
 
 
+def replace_words(db: Session, doc, user, reading: dict, make_field) -> None:
+    """Swap in a new reading of the page. Earlier corrections belonged to the
+    old words, so they go; the audit trail still lists them."""
+    require(doc, user, "correct")
+    doc.fields = [make_field(f) for f in reading["fields"]]
+    doc.raw_ocr_text = reading["raw_text"]
+    doc.corrected_text = None
+    doc.read_by_ai = True
+    flagged = sum(is_flagged(f) for f in doc.fields)
+    _log(db, doc, user, models.AuditAction.process,
+         f"Handwriting read: {len(doc.fields)} words, {flagged} flagged")
+
+
 def submit(db: Session, doc, user, note: str | None) -> None:
-    _require(doc, user, "submit")
+    require(doc, user, "submit")
     unchecked = sum(is_flagged(f) and not f.reviewed for f in doc.fields)
     if unchecked and not any(f.reviewed for f in doc.fields):
         raise WorkflowError("Check at least one flagged word before sending this for approval")
@@ -160,7 +173,7 @@ def _decide(doc, user, status: Status, comment: str | None) -> None:
 
 
 def approve(db: Session, doc, user, comment: str | None) -> None:
-    _require(doc, user, "approve")
+    require(doc, user, "approve")
     comment = (comment or "").strip() or None
     _decide(doc, user, Status.approved, comment)
     _log(db, doc, user, models.AuditAction.approve,
@@ -168,6 +181,6 @@ def approve(db: Session, doc, user, comment: str | None) -> None:
 
 
 def request_changes(db: Session, doc, user, comment: str) -> None:
-    _require(doc, user, "request_changes")
+    require(doc, user, "request_changes")
     _decide(doc, user, Status.changes_requested, comment)
     _log(db, doc, user, models.AuditAction.request_changes, comment)

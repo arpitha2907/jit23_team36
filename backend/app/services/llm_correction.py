@@ -5,9 +5,9 @@ words and noisy scans.  When enabled, one batched chat-completion call per
 document asks an OpenAI model for corrections to the flagged free-text
 tokens only, given the line each token sits on.
 
-Privacy: this is the only part of the pipeline that sends document text off
-the machine, so it is off by default (LLM_SUGGESTIONS_ENABLED) and every
-digit is masked before sending -- ID numbers, dates and PIN codes never
+Privacy: this sends document text off the machine (as does handwriting.py), so
+it is off by default (LLM_SUGGESTIONS_ENABLED) and every digit is masked before
+sending -- ID numbers, dates and PIN codes never
 leave the server, and tokens containing digits are left to the
 deterministic confusable fixes in correction.py.  Suggestions are never
 auto-applied; a reviewer still approves each one.

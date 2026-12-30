@@ -18,6 +18,7 @@ from app.db.database import SessionLocal, get_db
 from app.services import (
     document_context,
     fusion,
+    handwriting,
     languages,
     ocr_service,
     pipeline,
@@ -86,6 +87,27 @@ def _fail_abandoned(db: Session) -> None:
         db.commit()
 
 
+def _field(f: dict) -> models.DocumentField:
+    return models.DocumentField(
+        token=f["token"],
+        start_offset=f["index"],
+        end_offset=f["index"],
+        line_index=f["line_index"],
+        ocr_confidence=f["ocr_confidence"],
+        rule_flag=f["rule_flag"],
+        nlp_flag=f["nlp_flag"],
+        ml_score=f["ml_surprisal"],
+        fused_error_score=f["fused_error_score"],
+        suggestions=json.dumps(f["suggestions"]),
+        left=f["left"],
+        top=f["top"],
+        width=f["width"],
+        height=f["height"],
+        field_label=f["field_label"],
+        is_label_token=f["is_label_token"],
+    )
+
+
 def _run_pipeline_and_store(
     document_id: uuid.UUID,
     image_path: str,
@@ -110,28 +132,7 @@ def _run_pipeline_and_store(
             doc.image_height = result["image_height"]
             doc.page_matrix = json.dumps(result["page_matrix"])
             doc.cropped = result["cropped"]
-            for f in result["fields"]:
-                db.add(
-                    models.DocumentField(
-                        document_id=doc.id,
-                        token=f["token"],
-                        start_offset=f["index"],
-                        end_offset=f["index"],
-                        line_index=f["line_index"],
-                        ocr_confidence=f["ocr_confidence"],
-                        rule_flag=f["rule_flag"],
-                        nlp_flag=f["nlp_flag"],
-                        ml_score=f["ml_surprisal"],
-                        fused_error_score=f["fused_error_score"],
-                        suggestions=json.dumps(f["suggestions"]),
-                        left=f["left"],
-                        top=f["top"],
-                        width=f["width"],
-                        height=f["height"],
-                        field_label=f["field_label"],
-                        is_label_token=f["is_label_token"],
-                    )
-                )
+            doc.fields = [_field(f) for f in result["fields"]]
             db.add(
                 models.AuditLog(
                     document_id=doc.id,
@@ -327,8 +328,21 @@ def _notes_visible(submitter_id: uuid.UUID | None, viewer: models.User) -> bool:
     return viewer.role == models.UserRole.approver or submitter_id == viewer.id
 
 
+# Average OCR confidence below which the page as a whole is doubtful. Every
+# printed sample in ml/benchmark averages above 80; handwriting is far lower.
+_LOW_CONFIDENCE = 70
+
+
+def _low_confidence(doc: models.Document) -> bool:
+    if doc.read_by_ai or doc.raw_ocr_text is None:
+        return False
+    known = [f.ocr_confidence for f in doc.fields if f.ocr_confidence is not None]
+    return not known or sum(known) / len(known) < _LOW_CONFIDENCE
+
+
 def _result(doc: models.Document, user: models.User) -> dict:
     notes_visible = _notes_visible(doc.submitted_by_id, user)
+    allowed = review_workflow.allowed_actions(doc, user)
     fields = [
         {
             "id": str(f.id),
@@ -365,12 +379,15 @@ def _result(doc: models.Document, user: models.User) -> dict:
         "decided_by_email": _identity(doc.decided_by, user),
         "decided_at": doc.decided_at,
         "approver_comment": doc.approver_comment if notes_visible else None,
-        "allowed_actions": review_workflow.allowed_actions(doc, user),
+        "allowed_actions": allowed,
         "raw_text": doc.raw_ocr_text,
         "corrected_text": doc.corrected_text,
         "image_width": doc.image_width,
         "image_height": doc.image_height,
         "cropped": bool(doc.cropped),
+        "read_by_ai": bool(doc.read_by_ai),
+        "low_confidence": _low_confidence(doc),
+        "can_read_with_ai": "correct" in allowed and handwriting.is_enabled(),
         "fields": fields,
     }
 
@@ -449,6 +466,12 @@ def download_preview_image(
     doc: models.Document = Depends(require_document_access()),
 ):
     """Download the corrected document as a layout-preserving PNG."""
+    if doc.read_by_ai:
+        # Without word positions the corrections can't be drawn, and the plain
+        # scan must not pass for the corrected document.
+        raise HTTPException(
+            status_code=409, detail="A handwritten page can only be downloaded as text"
+        )
     return Response(
         content=_render(doc),
         media_type="image/png",
@@ -491,6 +514,59 @@ def _change(db: Session, doc: models.Document, user: models.User, action, *args)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     db.commit()
     return _result(doc, user)
+
+
+@router.post("/{document_id}/read-with-ai", response_model=schemas.DocumentResult)
+def read_with_ai(
+    db: Session = Depends(get_db),
+    doc: models.Document = Depends(require_document_access()),
+    user: models.User = Depends(get_current_user),
+):
+    """Replace the words with an AI reading of the page. This sends the page
+    image to OpenAI, so it only ever runs when the editor asks for it."""
+    if not handwriting.is_enabled():
+        raise HTTPException(status_code=409, detail="The handwriting reader is turned off")
+
+    def record_request(db, doc, user):
+        review_workflow.require(doc, user, "correct")
+        db.add(
+            models.AuditLog(
+                document_id=doc.id,
+                user_id=user.id,
+                action=models.AuditAction.ai_read,
+                detail="Page image sent to an outside online service for reading",
+            )
+        )
+
+    # Locking the user makes simultaneous requests count against the limit.
+    db.query(models.User).filter(models.User.id == user.id).with_for_update().one()
+    used = (
+        db.query(models.AuditLog)
+        .filter(
+            models.AuditLog.user_id == user.id,
+            models.AuditLog.action == models.AuditAction.ai_read,
+            models.AuditLog.timestamp > datetime.utcnow() - timedelta(days=1),
+        )
+        .count()
+    )
+    if used >= settings.handwriting_daily_limit:
+        db.rollback()
+        raise HTTPException(
+            status_code=429,
+            detail=f"You can read {settings.handwriting_daily_limit} handwritten pages per day",
+        )
+    # Saved before sending, so the record exists even if the reading fails.
+    # Committing also frees the row locks during the slow request.
+    _change(db, doc, user, record_request)
+    page = _render(doc, corrected=False)
+    doc_type = doc.doc_type
+    db.commit()
+    try:
+        reading = handwriting.read_page(page, doc_type)
+    except handwriting.ReadingFailed as exc:
+        logger.error("AI reading of document %s failed: %s", doc.id, exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _change(db, doc, user, review_workflow.replace_words, reading, _field)
 
 
 @router.post("/{document_id}/correct", response_model=schemas.DocumentResult)
