@@ -194,6 +194,42 @@ def test_editor_sees_the_comment_but_not_the_approvers_account(client, sign_in, 
         assert approver["email"] not in body and approver["id"] not in body
 
 
+def test_owner_does_not_see_notes_from_when_staff_submitted(
+    client, db_session, sign_in, document
+):
+    """Before roles were merged, someone else submitted the owner's document."""
+    owner, staff, approver = document["owner"], sign_in("editor"), sign_in("approver")
+    doc = db_session.get(models.Document, uuid.UUID(document["id"]))
+    doc.status = models.DocumentStatus.changes_requested
+    doc.submitted_by_id, doc.review_note = uuid.UUID(staff["id"]), "secret note"
+    doc.decided_by_id, doc.approver_comment = uuid.UUID(approver["id"]), "secret comment"
+    start = datetime.utcnow() - timedelta(days=1)
+    for i, (who, action, detail) in enumerate([
+        (staff, models.AuditAction.submit, "Sent: secret note"),
+        (approver, models.AuditAction.request_changes, "secret comment"),
+    ]):
+        db_session.add(models.AuditLog(
+            document_id=doc.id, user_id=uuid.UUID(who["id"]), action=action,
+            detail=detail, timestamp=start + timedelta(minutes=i),
+        ))
+    db_session.commit()
+
+    def seen(user):
+        return "".join(
+            client.get(f"/documents/{document['id']}/{page}", headers=user["headers"]).text
+            for page in ("result", "audit")
+        )
+
+    assert "secret" not in seen(owner)
+    assert seen(approver).count("secret") == 4
+
+    # Once the owner submits, the conversation is theirs.
+    _submitted(client, document, owner)
+    _act(client, document, approver, "request-changes", {"comment": "fix the name"})
+    assert "secret" not in seen(owner)
+    assert seen(owner).count("fix the name") == 2
+
+
 def test_accounts_differing_only_in_case_are_never_confused(client, db_session):
     for email in ("Twin@example.com", "TWIN@example.com"):
         db_session.add(models.User(email=email, hashed_password=hash_password(PASSWORD)))

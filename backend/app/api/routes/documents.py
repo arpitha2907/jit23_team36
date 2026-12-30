@@ -180,6 +180,10 @@ def upload_document(
     if not _looks_like_image(raw_bytes):
         raise HTTPException(status_code=400, detail="File is not a recognized image format")
     try:
+        preprocessing.check_dimensions(raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
         normalized_languages = languages.tesseract_language(ocr_languages)
         ocr_service.validate_languages(normalized_languages)
     except ValueError as exc:
@@ -316,7 +320,15 @@ def get_result(
     return _result(doc, user)
 
 
+def _notes_visible(submitter_id: uuid.UUID | None, viewer: models.User) -> bool:
+    """Editors now submit their own documents, so the notes are a conversation
+    with them. In earlier versions other staff submitted a document, and those
+    notes were never meant for its owner."""
+    return viewer.role == models.UserRole.approver or submitter_id == viewer.id
+
+
 def _result(doc: models.Document, user: models.User) -> dict:
+    notes_visible = _notes_visible(doc.submitted_by_id, user)
     fields = [
         {
             "id": str(f.id),
@@ -349,10 +361,10 @@ def _result(doc: models.Document, user: models.User) -> dict:
         "owner_email": doc.owner.email,
         "submitted_by_email": _identity(doc.submitted_by, user),
         "submitted_at": doc.submitted_at,
-        "review_note": doc.review_note,
+        "review_note": doc.review_note if notes_visible else None,
         "decided_by_email": _identity(doc.decided_by, user),
         "decided_at": doc.decided_at,
-        "approver_comment": doc.approver_comment,
+        "approver_comment": doc.approver_comment if notes_visible else None,
         "allowed_actions": review_workflow.allowed_actions(doc, user),
         "raw_text": doc.raw_ocr_text,
         "corrected_text": doc.corrected_text,
@@ -530,12 +542,25 @@ def get_audit(
     doc: models.Document = Depends(require_document_access()),
     viewer: models.User = Depends(get_current_user),
 ):
-    return [
-        {
-            "action": a.action,
-            "detail": a.detail,
-            "timestamp": a.timestamp.isoformat(),
-            "user_email": _identity(a.user, viewer),
+    entries = []
+    submitter_id = None
+    for a in doc.audit_logs:
+        if a.action == models.AuditAction.submit:
+            submitter_id = a.user_id
+        # These details quote the notes people write to each other.
+        quotes_note = a.user_id != viewer.id and a.action in {
+            models.AuditAction.submit,
+            models.AuditAction.request_changes,
+            models.AuditAction.approve,
         }
-        for a in doc.audit_logs
-    ]
+        entries.append(
+            {
+                "action": a.action,
+                "detail": None
+                if quotes_note and not _notes_visible(submitter_id, viewer)
+                else a.detail,
+                "timestamp": a.timestamp.isoformat(),
+                "user_email": _identity(a.user, viewer),
+            }
+        )
+    return entries

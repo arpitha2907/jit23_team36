@@ -83,3 +83,29 @@ def test_original_matches_the_page_ocr_saw(tmp_path, kind):
     ink = page.image[50:-50, 50:-50] < 90
     assert ink.sum() > 1000
     assert (image[50:-50, 50:-50][ink] < 170).mean() > 0.95
+
+
+def _png(width: int, height: int) -> bytes:
+    return cv2.imencode(".png", np.full((height, width), 255, np.uint8))[1].tobytes()
+
+
+@pytest.mark.parametrize("width, height", [(9000, 8000), (10, 20_001)])
+def test_oversized_upload_is_rejected(width, height):
+    with pytest.raises(ValueError, match="too large"):
+        preprocessing.check_dimensions(_png(width, height))
+
+
+def test_ordinary_photo_is_accepted_and_damaged_file_is_not():
+    preprocessing.check_dimensions(_png(8000, 6000))
+    with pytest.raises(ValueError, match="damaged"):
+        preprocessing.check_dimensions(b"\x89PNG\r\n\x1a\n junk")
+
+
+@pytest.mark.parametrize("width, height", [(600, 20_000), (3000, 20_000), (2, 20_000), (20_000, 2)])
+def test_long_images_do_not_grow_without_limit(width, height):
+    w, h = preprocessing._page_size(width, height)
+    assert w >= 1 and 1 <= h <= 20_000 and w * h <= 16_100_000
+
+
+def test_ordinary_page_size_is_unaffected_by_the_limit():
+    assert preprocessing._page_size(2480, 3508) == (2480, 3508)
