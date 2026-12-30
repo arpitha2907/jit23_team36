@@ -143,7 +143,9 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
           <p>
             {query
               ? `No words match “${query}”.`
-              : 'Nothing flagged. Turn off the filter to see every word.'}
+              : fields.length === 0
+                ? 'No words were found in this image.'
+                : 'Nothing flagged. Turn off the filter to see every word.'}
           </p>
         </div>
       ) : (

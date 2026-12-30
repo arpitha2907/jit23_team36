@@ -64,6 +64,21 @@ def _mask_positions(input_ids: torch.Tensor, mask_token_id: int) -> torch.Tensor
     return (input_ids == mask_token_id).float().argmax(dim=1)
 
 
+def _mask_logits(model, encoding, mask_cols: torch.Tensor) -> torch.Tensor:
+    """Vocabulary scores at each row's [MASK] only: (batch, vocab).
+
+    Scoring every position of a batch takes several GB with the Indic model's
+    197,000-entry vocabulary, enough to get the server killed on a full page.
+    """
+    rows = torch.arange(len(mask_cols))
+    with torch.no_grad():
+        head = getattr(model, "cls", None)  # BERT's vocabulary layer
+        if head is None:
+            return model(**encoding).logits[rows, mask_cols]
+        hidden = model.base_model(**encoding).last_hidden_state
+        return head(hidden[rows, mask_cols])
+
+
 def token_surprisal(tokens: List[str], index: int, language_codes=None) -> float:
     """-log P(original token | context), via one masked BERT forward pass.
     Returns 0.0 for an empty token list or an out-of-range index, rather
@@ -115,15 +130,11 @@ def batch_token_surprisal(
             target_ids.append(ids[0] if ids else tokenizer.unk_token_id)
 
         encoding = _masked_encoding(tokenizer, windows)
-        with torch.no_grad():
-            logits = model(**encoding).logits  # (batch, seq_len, vocab)
-
         mask_cols = _mask_positions(encoding["input_ids"], mask_id)
-        log_probs = torch.log_softmax(logits, dim=-1)
+        log_probs = torch.log_softmax(_mask_logits(model, encoding, mask_cols), dim=-1)
         for row, target_id in enumerate(target_ids):
-            mask_col = int(mask_cols[row].item())
             # Floor avoids -inf surprisal on a near-zero predicted probability.
-            log_p = max(log_probs[row, mask_col, target_id].item(), -30.0)
+            log_p = max(log_probs[row, target_id].item(), -30.0)
             surprisals[chunk_start + row] = -log_p
 
     return surprisals
@@ -176,12 +187,10 @@ def batch_top_k_predictions(
         if not windows:
             continue
         encoding = _masked_encoding(tokenizer, [words for _, words in windows])
-        with torch.no_grad():
-            logits = model(**encoding).logits
-
         mask_cols = _mask_positions(encoding["input_ids"], tokenizer.mask_token_id)
+        logits = _mask_logits(model, encoding, mask_cols)
         for row, (idx, _) in enumerate(windows):
-            probs = torch.softmax(logits[row, int(mask_cols[row].item())], dim=-1)
+            probs = torch.softmax(logits[row], dim=-1)
             top_ids = torch.topk(probs, k).indices.tolist()
             predictions[idx] = tokenizer.convert_ids_to_tokens(top_ids)
     return predictions

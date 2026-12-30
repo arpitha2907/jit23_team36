@@ -20,6 +20,10 @@ from app.services import (
 
 logger = logging.getLogger(__name__)
 
+# A crop with fewer clearly read words than this is checked against the whole photo.
+_MIN_CLEAR_WORDS = 10
+_CLEAR_CONFIDENCE = 60
+
 
 def join_lines(tokens: list[str], lines: list[int | None]) -> str:
     """Document text with the scan's line breaks."""
@@ -31,18 +35,37 @@ def join_lines(tokens: list[str], lines: list[int | None]) -> str:
     return text
 
 
+def _clear_words(words: list[dict]) -> int:
+    return sum(
+        w["conf"] >= _CLEAR_CONFIDENCE and sum(c.isalnum() for c in w["text"]) >= 2 for w in words
+    )
+
+
+def _read_page(image_path: str, language_codes: list[str]) -> tuple[preprocessing.Page, list[dict]]:
+    """Clean up and OCR the photo. If the crop holds hardly any words it was
+    probably not the document, so the whole photo is read too and the better
+    result kept."""
+    page = preprocessing.preprocess_image(image_path)
+    words = ocr_service.run_ocr(page.image, languages=language_codes)["words"]
+    if page.cropped and _clear_words(words) < _MIN_CLEAR_WORDS:
+        whole = preprocessing.preprocess_image(image_path, crop=False)
+        whole_words = ocr_service.run_ocr(whole.image, languages=language_codes)["words"]
+        if _clear_words(whole_words) > _clear_words(words):
+            return whole, whole_words
+    return page, words
+
+
 def process_document(
     image_path: str,
     doc_type: str = "generic",
     ocr_languages: str | list[str] | None = None,
 ) -> dict:
     normalized_languages = languages.normalize_language_codes(ocr_languages)
-    page = preprocessing.preprocess_image(image_path)
+    page, ocr_words = _read_page(image_path, normalized_languages)
     image_height, image_width = page.image.shape[:2]
 
-    ocr_result = ocr_service.run_ocr(page.image, languages=normalized_languages)
     words = field_extraction.annotate_field_labels(
-        field_extraction.split_glued_labels(ocr_result["words"])
+        field_extraction.split_glued_labels(ocr_words)
     )
     tokens = [w["text"] for w in words]
     lines = field_extraction.line_numbers(words)

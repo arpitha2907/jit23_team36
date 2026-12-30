@@ -109,3 +109,26 @@ def test_pipeline_uses_batch_inference():
     assert result["fields"][0]["ml_surprisal"] == 0.0
 
     assert result["fields"][1]["ml_surprisal"] == 0.2
+
+
+def test_scoring_only_the_masked_word_gives_the_same_scores():
+    import torch
+    from transformers import BertConfig, BertForMaskedLM
+
+    torch.manual_seed(0)
+    model = BertForMaskedLM(
+        BertConfig(
+            vocab_size=50, hidden_size=16, num_hidden_layers=2,
+            num_attention_heads=2, intermediate_size=32,
+        )
+    ).eval()
+    encoding = {
+        "input_ids": torch.randint(1, 50, (3, 12)),
+        "attention_mask": torch.tensor([[1] * 12, [1] * 9 + [0] * 3, [1] * 5 + [0] * 7]),
+    }
+    columns = torch.tensor([4, 8, 1])
+    with torch.no_grad():
+        expected = model(**encoding).logits[torch.arange(3), columns]
+    scores = ml_context._mask_logits(model, encoding, columns)
+    assert scores.shape == (3, 50)
+    assert torch.allclose(scores, expected, atol=1e-5)

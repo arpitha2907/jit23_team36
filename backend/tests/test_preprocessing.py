@@ -117,3 +117,41 @@ def test_opencv_itself_refuses_oversized_images(tmp_path):
     path.write_bytes(_png(9000, 8000))
     with pytest.raises(cv2.error, match="MAX_IMAGE_PIXELS"):
         preprocessing.load_image(str(path))
+
+
+def _card_with_qr_code() -> np.ndarray:
+    """A tinted card filling the photo, with a QR code on a white square."""
+    card = np.full((800, 1250, 3), (225, 200, 160), np.uint8)
+    for i in range(6):
+        cv2.putText(card, "Sample record", (50, 150 + i * 100),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 0), 3)
+    code = cv2.QRCodeEncoder_create().encode("SAMPLE ONLY " * 8)
+    code = cv2.resize(code, (440, 440), interpolation=cv2.INTER_NEAREST)
+    card[150:650, 700:1200] = 255
+    card[180:620, 730:1170] = code[:, :, None]
+    return card
+
+
+def test_qr_code_is_not_mistaken_for_the_document(monkeypatch):
+    card = _card_with_qr_code()
+    assert preprocessing.find_document(card) is None
+    # Without the check the white square is chosen, so this card does test it.
+    monkeypatch.setattr(preprocessing, "_is_qr_code", lambda *_: False)
+    assert preprocessing.find_document(card) is not None
+
+
+def test_document_with_a_small_qr_code_is_still_found():
+    photo, corners = _photo()
+    code = cv2.QRCodeEncoder_create().encode("SAMPLE ONLY")
+    photo[850:1050, 1300:1500] = cv2.resize(
+        code, (200, 200), interpolation=cv2.INTER_NEAREST
+    )[:, :, None]
+    found = preprocessing.find_document(photo)
+    assert found is not None
+    assert np.abs(found - corners).max() < 20
+
+
+def test_whole_photo_can_be_kept(tmp_path):
+    path = str(tmp_path / "photo.png")
+    cv2.imwrite(path, _photo()[0])
+    assert not preprocessing.preprocess_image(path, crop=False).cropped

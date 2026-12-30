@@ -481,7 +481,8 @@ def test_low_confidence_warning(client, db_session, document, confidence, warned
     assert result["low_confidence"] is warned
 
 
-@pytest.mark.parametrize("value", ["\u200b", "\u2800", "\u3164", "\u0301", "e" + "\u0301" * 9])
+@pytest.mark.parametrize("value", ["\u200b", "\u2800", "\u3164", "\u0301", "e" + "\u0301" * 9,
+                                   "e" + "\u0301\u200d" * 9, "12\u202e34", "Ra\u200bm", "a\u0007b"])
 def test_invisible_or_abusive_corrections_are_refused(client, document, value):
     assert _correct(client, document, document["owner"], 0, value).status_code == 422
 
