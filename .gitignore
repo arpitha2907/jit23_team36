@@ -7,3 +7,4 @@ backend/data/
 backend/models/*.joblib
 .DS_Store
 docker-compose.override.yml
+ml/benchmark/data/
