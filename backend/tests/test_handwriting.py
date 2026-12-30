@@ -96,3 +96,9 @@ def test_disabled_without_a_key(monkeypatch):
     monkeypatch.setattr(settings, "handwriting_reader_enabled", True)
     monkeypatch.setattr(settings, "openai_api_key", "")
     assert not handwriting.is_enabled()
+
+
+def test_endless_answer_is_refused(models_answer):
+    models_answer(["word " * 1001], ["word"])
+    with pytest.raises(handwriting.ReadingFailed, match="too much text"):
+        handwriting.read_page(PAGE)

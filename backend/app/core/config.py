@@ -45,8 +45,12 @@ class Settings(BaseSettings):
     openai_vision_model: str = os.getenv("OPENAI_VISION_MODEL", "gpt-6.1-terra")
     # A different model reads the page again to expose doubtful words.
     openai_vision_check_model: str = os.getenv("OPENAI_VISION_CHECK_MODEL", "gpt-6-luna")
-    # Per editor. Anyone can register, and every page costs money.
+    # Every page costs money. Anyone can register more accounts, so there is a
+    # limit for all editors together as well as for each one.
     handwriting_daily_limit: int = int(os.getenv("HANDWRITING_DAILY_LIMIT", "20"))
+    handwriting_daily_limit_total: int = int(
+        os.getenv("HANDWRITING_DAILY_LIMIT_TOTAL", "100")
+    )
 
     upload_dir: str = os.getenv("UPLOAD_DIR", "./data/uploads")
     max_upload_size_mb: int = int(os.getenv("MAX_UPLOAD_SIZE_MB", "15"))

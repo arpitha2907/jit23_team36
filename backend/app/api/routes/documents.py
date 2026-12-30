@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import case, func
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app import schemas
@@ -45,6 +45,7 @@ _IMAGE_SIGNATURES = (
 # Processing runs in memory, so a server restart abandons it. Anything this
 # old is reported as failed instead of "processing" forever.
 _PROCESSING_TIMEOUT = timedelta(minutes=30)
+_AI_READ_LOCK = 710_001  # arbitrary; identifies the lock in PostgreSQL
 
 
 def _looks_like_image(raw_bytes: bytes) -> bool:
@@ -538,23 +539,20 @@ def read_with_ai(
             )
         )
 
-    # Locking the user makes simultaneous requests count against the limit.
-    db.query(models.User).filter(models.User.id == user.id).with_for_update().one()
-    used = (
-        db.query(models.AuditLog)
-        .filter(
-            models.AuditLog.user_id == user.id,
-            models.AuditLog.action == models.AuditAction.ai_read,
-            models.AuditLog.timestamp > datetime.utcnow() - timedelta(days=1),
-        )
-        .count()
+    # One request at a time gets past here, so none can slip over a limit.
+    db.execute(select(func.pg_advisory_xact_lock(_AI_READ_LOCK)))
+    recent = db.query(models.AuditLog).filter(
+        models.AuditLog.action == models.AuditAction.ai_read,
+        models.AuditLog.timestamp > datetime.utcnow() - timedelta(days=1),
     )
-    if used >= settings.handwriting_daily_limit:
+    limit = None
+    if recent.filter(models.AuditLog.user_id == user.id).count() >= settings.handwriting_daily_limit:
+        limit = f"You can read {settings.handwriting_daily_limit} handwritten pages per day"
+    elif recent.count() >= settings.handwriting_daily_limit_total:
+        limit = "The daily limit for handwritten pages has been reached; try again tomorrow"
+    if limit:
         db.rollback()
-        raise HTTPException(
-            status_code=429,
-            detail=f"You can read {settings.handwriting_daily_limit} handwritten pages per day",
-        )
+        raise HTTPException(status_code=429, detail=limit)
     # Saved before sending, so the record exists even if the reading fails.
     # Committing also frees the row locks during the slow request.
     _change(db, doc, user, record_request)

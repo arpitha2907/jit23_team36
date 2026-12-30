@@ -237,6 +237,7 @@ export default function DocumentView({ documentId, onBack, onUnsavedChange }) {
         <ApprovalPanel
           documentId={documentId}
           unchecked={unchecked}
+          handwritten={result.read_by_ai}
           onUpdated={handleUpdated}
         />
       )}

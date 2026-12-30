@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { approveDocument, errorText, requestChanges } from '../api'
 import { AlertIcon, CheckIcon } from './Icons'
 
-export default function ApprovalPanel({ documentId, unchecked, onUpdated }) {
+export default function ApprovalPanel({ documentId, unchecked, handwritten, onUpdated }) {
   const [comment, setComment] = useState('')
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
@@ -35,6 +35,12 @@ export default function ApprovalPanel({ documentId, unchecked, onUpdated }) {
               The editor didn’t check {unchecked} flagged word{unchecked === 1 ? '' : 's'}. Compare{' '}
               {unchecked === 1 ? 'it' : 'them'} with the scan before approving.
             </span>
+          </p>
+        )}
+        {handwritten && (
+          <p className="alert alert--warning">
+            <AlertIcon className="alert__icon" width={16} height={16} />
+            <span>Handwritten page: compare every line with the scan before approving.</span>
           </p>
         )}
         <div className="field">
