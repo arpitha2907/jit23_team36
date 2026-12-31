@@ -36,6 +36,11 @@ def is_flagged(field: models.DocumentField) -> bool:
     return (field.fused_error_score or 0.0) >= fusion.REVIEW_THRESHOLD
 
 
+def is_removed(field: models.DocumentField) -> bool:
+    """Saved as an empty correction; None means there is no correction."""
+    return field.accepted_correction == ""
+
+
 # "approve" is here because the first release logged each accepted word as one.
 # (A real approval ends the workflow, so it can't block a later decision.)
 _REVIEW_WORK = {
@@ -96,7 +101,9 @@ def _log(db: Session, doc, user, action, detail) -> None:
 def build_corrected_text(doc: models.Document) -> str:
     """Always built from every saved decision, so a later save can't drop
     corrections made in an earlier one."""
-    fields = sorted(doc.fields, key=lambda f: f.start_offset)
+    fields = sorted(
+        (f for f in doc.fields if not is_removed(f)), key=lambda f: f.start_offset
+    )
     return join_lines(
         [f.accepted_correction or f.token for f in fields],
         [f.line_index for f in fields],
@@ -112,7 +119,10 @@ def apply_corrections(db: Session, doc, user, decisions) -> None:
 
     for decision in decisions:
         field = fields[decision.field_id]
-        correction = decision.corrected_value if decision.accept else None
+        if decision.remove:
+            correction = ""
+        else:
+            correction = decision.corrected_value if decision.accept else None
         if correction == field.token:
             correction = None  # "corrected" to the same text: kept as it was
         if field.reviewed and field.accepted_correction == correction:
@@ -124,6 +134,8 @@ def apply_corrections(db: Session, doc, user, decisions) -> None:
         field.reviewed_at = datetime.utcnow()
         if correction is None:
             _log(db, doc, user, models.AuditAction.reject, f'Kept "{field.token}"')
+        elif correction == "":
+            _log(db, doc, user, models.AuditAction.edit, f'Removed "{before}"')
         else:
             _log(db, doc, user, models.AuditAction.edit, f'"{before}" → "{correction}"')
     doc.corrected_text = build_corrected_text(doc)
@@ -156,8 +168,11 @@ def submit(db: Session, doc, user, note: str | None) -> None:
     doc.submitted_at = datetime.utcnow()
     doc.review_note = (note or "").strip() or None
     doc.corrected_text = build_corrected_text(doc)
-    changed = sum(f.accepted_correction is not None for f in doc.fields)
+    removed = sum(is_removed(f) for f in doc.fields)
+    changed = sum(f.accepted_correction is not None for f in doc.fields) - removed
     detail = f"Sent for approval with {changed} correction{'s' if changed != 1 else ''}"
+    if removed:
+        detail += f", {removed} word{'s' if removed != 1 else ''} removed"
     if unchecked:
         detail += f", {unchecked} flagged word{'s' if unchecked != 1 else ''} not checked"
     if doc.review_note:

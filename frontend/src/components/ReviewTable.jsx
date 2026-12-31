@@ -29,9 +29,16 @@ function decisionFor(field, unsaved) {
   if (!field.reviewed) return null
   return {
     accept: Boolean(field.accepted_correction),
+    remove: field.removed,
     corrected_value: field.accepted_correction,
     saved: true,
   }
+}
+
+function describe({ accept, remove, corrected_value: value, saved }) {
+  if (remove) return saved ? 'Removed from the text' : 'Unsaved: remove from the text'
+  if (accept) return `${saved ? 'Corrected to' : 'Unsaved: change to'} “${value}”`
+  return saved ? 'Kept as scanned' : 'Unsaved: keep as scanned'
 }
 
 export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
@@ -69,7 +76,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
     const q = query.trim().toLowerCase()
     return fields.filter(
       (f) =>
-        (!flaggedOnly || f.flagged || f.accepted_correction) &&
+        (!flaggedOnly || f.flagged || f.accepted_correction || f.removed) &&
         (!q || f.token.toLowerCase().includes(q) || f.field_label?.toLowerCase().includes(q))
     )
   }, [fields, flaggedOnly, query])
@@ -83,6 +90,14 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
     setDecided((prev) => ({
       ...prev,
       [field.id]: { field_id: field.id, accept: value !== null, corrected_value: value },
+    }))
+    type(field, '')
+  }
+
+  function remove(field) {
+    setDecided((prev) => ({
+      ...prev,
+      [field.id]: { field_id: field.id, accept: false, remove: true },
     }))
     type(field, '')
   }
@@ -234,12 +249,23 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                                 type="button"
                                 className="btn btn--sm"
                                 disabled={locked}
-                                aria-pressed={decision?.accept === false}
+                                aria-pressed={Boolean(decision && !decision.accept && !decision.remove)}
                                 aria-label={`Keep “${f.token}” as scanned`}
                                 onClick={() => decide(f, null)}
                               >
                                 <CheckIcon width={14} height={14} />
                                 Keep as is
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn--sm"
+                                disabled={locked}
+                                aria-pressed={Boolean(decision?.remove)}
+                                aria-label={`Remove “${f.token}” from the text`}
+                                title="For marks that aren’t words. The scan itself isn’t changed."
+                                onClick={() => remove(f)}
+                              >
+                                Remove
                               </button>
                             </span>
                             <form
@@ -266,13 +292,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                           </>
                         )}
                         <span className="text-xs muted">
-                          {decision
-                            ? decision.accept
-                              ? `${decision.saved ? 'Corrected to' : 'Unsaved: change to'} “${decision.corrected_value}”`
-                              : `${decision.saved ? 'Kept as scanned' : 'Unsaved: keep as scanned'}`
-                            : f.flagged
-                              ? 'Not checked yet'
-                              : ''}
+                          {decision ? describe(decision) : f.flagged ? 'Not checked yet' : ''}
                           {decision && !decision.saved && (
                             <button type="button" className="link-btn" disabled={locked} onClick={() => undo(f)}>
                               Undo

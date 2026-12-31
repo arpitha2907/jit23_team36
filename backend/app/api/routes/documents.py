@@ -366,7 +366,8 @@ def _result(doc: models.Document, user: models.User) -> dict:
             "fused_error_score": f.fused_error_score,
             "flagged": review_workflow.is_flagged(f),
             "suggestions": json.loads(f.suggestions) if f.suggestions else [],
-            "accepted_correction": f.accepted_correction,
+            "accepted_correction": f.accepted_correction or None,
+            "removed": review_workflow.is_removed(f),
             "reviewed": f.reviewed,
             "reviewed_by_email": _identity(f.reviewed_by, user),
             "left": f.left,
@@ -406,7 +407,9 @@ def _result(doc: models.Document, user: models.User) -> dict:
 
 def _render(doc: models.Document, corrected: bool = True) -> bytes:
     """The straightened scan, with corrections drawn at each corrected word's
-    position -- everything else is left as the real scanned pixels."""
+    position -- everything else is left as the real scanned pixels. That
+    includes words removed from the text: what OCR misread there is often part
+    of a photo or stamp, and erasing it would alter the document."""
     if not doc.image_width or not doc.image_height:
         raise HTTPException(
             status_code=409, detail="Document hasn't finished processing yet"

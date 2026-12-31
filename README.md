@@ -253,7 +253,7 @@ needs_review ──submit──> pending_approval ──approve──> approved 
 | `/documents/{id}/preview-image` | GET | The page with corrections, or as scanned with `corrected=false` |
 | `/documents/{id}/original-image` | GET | The whole photo as uploaded |
 | `/documents/{id}/read-with-ai` | POST | Read a handwritten page, if enabled (editor) |
-| `/documents/{id}/correct` | POST | Save corrections (editor) |
+| `/documents/{id}/correct` | POST | Save corrections: change a word, keep it, or remove a stray mark from the text (editor) |
 | `/documents/{id}/submit` | POST | Send for approval (editor) |
 | `/documents/{id}/approve` | POST | Approve (approver) |
 | `/documents/{id}/request-changes` | POST | Return with a comment (approver) |

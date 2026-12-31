@@ -86,6 +86,7 @@ class FieldResult(BaseModel):
     flagged: bool
     suggestions: List[str] = []
     accepted_correction: Optional[str] = None
+    removed: bool = False
     reviewed: bool
     reviewed_by_email: Optional[str] = None
     left: Optional[int] = None
@@ -156,14 +157,18 @@ def _has_mark_pile(text: str) -> bool:
 
 class CorrectionDecision(BaseModel):
     """accept=True replaces the word with corrected_value; accept=False
-    confirms the OCR text is right as it is."""
+    confirms the OCR text is right as it is; remove=True leaves it out of the
+    document text, for marks that were never words."""
 
     field_id: uuid.UUID
-    accept: bool
+    accept: bool = False
+    remove: bool = False
     corrected_value: Optional[str] = Field(default=None, max_length=500)
 
     @model_validator(mode="after")
     def _accept_needs_value(self):
+        if self.remove and (self.accept or self.corrected_value):
+            raise ValueError("A removed word can't also have a correction")
         if self.corrected_value is not None:
             self.corrected_value = " ".join(self.corrected_value.split())
         if self.accept and not self.corrected_value:
