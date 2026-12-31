@@ -1,16 +1,21 @@
 """Uploads waiting to be read must not hold up the rest of the server."""
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app.api.deps import get_current_user
 from app.api.routes import documents
 from app.db import models
+from app.db.database import get_db
 from app.main import app
+from app.services import ocr_service
 
 RESULT = {
     "raw_text": "hello", "image_width": 10, "image_height": 10,
@@ -106,3 +111,59 @@ def test_one_account_cannot_fill_the_queue(client, db_session, owner, monkeypatc
     ]
     assert codes == [200] * documents._MAX_UNFINISHED_PER_USER + [429]
     assert len(queued) == documents._MAX_UNFINISHED_PER_USER
+
+
+def test_simultaneous_uploads_cannot_pass_the_limit_together(
+    client, db_session, owner, engine, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(documents._PROCESSING, "submit", lambda *args: None)
+    monkeypatch.setattr(documents.settings, "upload_dir", str(tmp_path))
+    monkeypatch.setattr(documents, "_MAX_UNFINISHED_PER_USER", 2)
+    sessions = sessionmaker(bind=engine)
+
+    def separate_session():
+        with sessions() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = separate_session
+    owner_id = owner.id
+    app.dependency_overrides[get_current_user] = lambda: models.User(
+        id=owner_id, role=models.UserRole.editor
+    )
+    png = cv2.imencode(".png", np.full((200, 200), 255, np.uint8))[1].tobytes()
+    start = threading.Barrier(8)
+
+    def upload(_):
+        start.wait()
+        return client.post("/documents/upload", files={"file": ("a.png", png)}).status_code
+
+    with ThreadPoolExecutor(8) as pool:
+        codes = sorted(pool.map(upload, range(8)))
+    assert codes == [200] * 2 + [429] * 6
+    assert len(list(tmp_path.iterdir())) == 4  # refused uploads leave no files
+
+
+def test_a_failure_is_recorded_once_the_database_is_back(
+    db_session, owner, worker_engine, monkeypatch, tmp_path
+):
+    doc = _document(db_session, owner)
+    working = documents.SessionLocal
+    attempts = []
+
+    def flaky():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise OperationalError("select", {}, Exception("down"))
+        return working()
+
+    monkeypatch.setattr(documents, "SessionLocal", flaky)
+    monkeypatch.setattr(documents, "_FAILURE_RETRY_SECONDS", (0, 0))
+    _run(monkeypatch, tmp_path, doc, lambda *a, **k: RESULT)
+    db_session.refresh(doc)
+    assert doc.status == models.DocumentStatus.failed
+
+
+def test_a_stuck_page_is_stopped(monkeypatch):
+    monkeypatch.setattr(ocr_service, "TIMEOUT_SECONDS", 0.01)
+    with pytest.raises(RuntimeError, match="timeout"):
+        ocr_service.run_ocr(np.full((2000, 2000), 255, np.uint8), "eng")

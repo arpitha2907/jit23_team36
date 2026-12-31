@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import case, func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, joinedload
 
 from app import schemas
@@ -50,6 +52,7 @@ _IMAGE_SIGNATURES = (
 _PROCESSING = ThreadPoolExecutor(max_workers=2, thread_name_prefix="processing")
 # So one account can't fill the queue for everyone else.
 _MAX_UNFINISHED_PER_USER = 10
+_FAILURE_RETRY_SECONDS = (5, 15, 40)
 _AI_READ_LOCK = 710_001  # arbitrary; identifies the lock in PostgreSQL
 
 
@@ -118,6 +121,20 @@ def _store_result(db: Session, document_id: uuid.UUID, result: dict | None, deta
     db.commit()
 
 
+def _store_failure(document_id: uuid.UUID, detail: str) -> None:
+    """Retried because the database may be what failed, and the document would
+    show as processing until the next restart."""
+    for delay in (*_FAILURE_RETRY_SECONDS, None):
+        try:
+            with SessionLocal() as db:
+                _store_result(db, document_id, None, detail)
+            return
+        except OperationalError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
 def _run_pipeline_and_store(
     document_id: uuid.UUID,
     image_path: str,
@@ -137,8 +154,7 @@ def _run_pipeline_and_store(
             # Only the error type: messages can quote text from the document.
             error = type(exc).__name__
             logger.error("Processing document %s failed: %s", document_id, error)
-            with SessionLocal() as db:
-                _store_result(db, document_id, None, f"Pipeline failed ({error})")
+            _store_failure(document_id, f"Pipeline failed ({error})")
     except Exception as exc:  # noqa: BLE001 - nothing reads the worker's outcome
         logger.error("Could not record document %s: %s", document_id, type(exc).__name__)
     finally:
@@ -154,20 +170,6 @@ def upload_document(
     db: Session = Depends(get_db),
     user: models.User = Depends(require_role(models.UserRole.editor)),
 ):
-    unfinished = (
-        db.query(models.Document)
-        .filter(
-            models.Document.owner_id == user.id,
-            models.Document.status == models.DocumentStatus.processing,
-        )
-        .count()
-    )
-    if unfinished >= _MAX_UNFINISHED_PER_USER:
-        raise HTTPException(
-            status_code=429,
-            detail=f"{unfinished} of your documents are still processing. "
-            "Wait for one to finish, then upload again.",
-        )
     doc_id = uuid.uuid4()
     raw_bytes = file.file.read(settings.max_upload_size_bytes + 1)
     if len(raw_bytes) > settings.max_upload_size_bytes:
@@ -187,6 +189,25 @@ def upload_document(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # Locking the user's row until the commit below makes simultaneous uploads
+    # take turns here, so they can't all pass the check together.
+    db.query(models.User.id).filter(models.User.id == user.id).with_for_update(
+        key_share=True
+    ).one()
+    unfinished = (
+        db.query(models.Document)
+        .filter(
+            models.Document.owner_id == user.id,
+            models.Document.status == models.DocumentStatus.processing,
+        )
+        .count()
+    )
+    if unfinished >= _MAX_UNFINISHED_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail=f"{unfinished} of your documents are still processing. "
+            "Wait for one to finish, then upload again.",
+        )
     os.makedirs(settings.upload_dir, exist_ok=True)
     encrypted_path = os.path.join(settings.upload_dir, f"{doc_id}.enc")
     storage.save_encrypted_file(raw_bytes, encrypted_path)
@@ -345,7 +366,8 @@ def _result(doc: models.Document, user: models.User) -> dict:
             "fused_error_score": f.fused_error_score,
             "flagged": review_workflow.is_flagged(f),
             "suggestions": json.loads(f.suggestions) if f.suggestions else [],
-            "accepted_correction": f.accepted_correction,
+            "accepted_correction": f.accepted_correction or None,
+            "removed": review_workflow.is_removed(f),
             "reviewed": f.reviewed,
             "reviewed_by_email": _identity(f.reviewed_by, user),
             "left": f.left,
@@ -385,7 +407,9 @@ def _result(doc: models.Document, user: models.User) -> dict:
 
 def _render(doc: models.Document, corrected: bool = True) -> bytes:
     """The straightened scan, with corrections drawn at each corrected word's
-    position -- everything else is left as the real scanned pixels."""
+    position -- everything else is left as the real scanned pixels. That
+    includes words removed from the text: what OCR misread there is often part
+    of a photo or stamp, and erasing it would alter the document."""
     if not doc.image_width or not doc.image_height:
         raise HTTPException(
             status_code=409, detail="Document hasn't finished processing yet"

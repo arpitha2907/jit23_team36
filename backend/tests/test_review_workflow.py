@@ -510,3 +510,42 @@ def test_interrupted_documents_fail_at_the_next_start(db_session, tmp_path, monk
     assert recovery.fail_abandoned(db_session) >= 1
     assert doc.status == models.DocumentStatus.failed
     assert not working_copy.exists()
+
+
+def _remove(client, doc, user, index, **extra):
+    decision = {"field_id": doc["fields"][index], "remove": True, **extra}
+    return _act(client, doc, user, "correct", {"decisions": [decision]})
+
+
+def test_a_removed_word_leaves_the_text_and_can_come_back(client, document):
+    owner = document["owner"]
+    result = _remove(client, document, owner, 0).json()
+    assert result["corrected_text"] == "Asha\nTovvn: Mysuru"
+    assert result["fields"][0]["removed"] is True
+    assert result["fields"][0]["accepted_correction"] is None
+    assert result["fields"][0]["reviewed"] is True
+    result = _correct(client, document, owner, 0, None).json()
+    assert result["corrected_text"] == "Nane: Asha\nTovvn: Mysuru"
+    assert result["fields"][0]["removed"] is False
+
+
+def test_removing_a_whole_line_leaves_no_blank_line(client, document):
+    _remove(client, document, document["owner"], 0)
+    result = _remove(client, document, document["owner"], 1).json()
+    assert result["corrected_text"] == "Tovvn: Mysuru"
+
+
+def test_removals_are_in_the_audit_trail(client, document):
+    owner = document["owner"]
+    _remove(client, document, owner, 0)
+    _correct(client, document, owner, 2, "Town:")
+    assert _act(client, document, owner, "submit").status_code == 200
+    audit = client.get(f"/documents/{document['id']}/audit", headers=owner["headers"]).json()
+    details = [a["detail"] for a in audit]
+    assert 'Removed "Nane:"' in details
+    assert "Sent for approval with 1 correction, 1 word removed" in details
+
+
+def test_a_word_cannot_be_removed_and_corrected(client, document):
+    resp = _remove(client, document, document["owner"], 0, accept=True, corrected_value="x")
+    assert resp.status_code == 422

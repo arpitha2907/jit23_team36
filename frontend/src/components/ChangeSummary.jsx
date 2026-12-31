@@ -1,9 +1,10 @@
 // What the approver has to check: every correction, and every flagged word that
 // was kept as scanned or never looked at.
 export default function ChangeSummary({ fields }) {
-  const rows = fields.filter((f) => f.accepted_correction || f.flagged)
+  const rows = fields.filter((f) => f.accepted_correction || f.removed || f.flagged)
   const corrected = rows.filter((f) => f.accepted_correction).length
-  const unchecked = rows.filter((f) => !f.accepted_correction && !f.reviewed).length
+  const removed = rows.filter((f) => f.removed).length
+  const unchecked = rows.filter((f) => !f.reviewed).length
 
   return (
     <section className="card" aria-labelledby="changes-heading">
@@ -11,8 +12,8 @@ export default function ChangeSummary({ fields }) {
         <div className="card__title-group">
           <h2 id="changes-heading">Changes made</h2>
           <p className="text-sm muted">
-            {corrected} corrected · {rows.length - corrected - unchecked} kept as scanned · {unchecked}{' '}
-            not checked
+            {corrected} corrected · {removed} removed ·{' '}
+            {rows.length - corrected - removed - unchecked} kept as scanned · {unchecked} not checked
           </p>
         </div>
       </div>
@@ -38,7 +39,7 @@ export default function ChangeSummary({ fields }) {
                     {f.field_label ?? '—'}
                   </td>
                   <td role="cell" data-label="Scanned text">
-                    {f.accepted_correction ? (
+                    {f.accepted_correction || f.removed ? (
                       <del className="diff diff--old">{f.token}</del>
                     ) : (
                       <span className="mono">{f.token}</span>
@@ -47,6 +48,8 @@ export default function ChangeSummary({ fields }) {
                   <td role="cell" data-label="Final text">
                     {f.accepted_correction ? (
                       <ins className="diff diff--new">{f.accepted_correction}</ins>
+                    ) : f.removed ? (
+                      <span className="muted">Removed from the text</span>
                     ) : f.reviewed ? (
                       <span className="muted">Kept as scanned</span>
                     ) : (

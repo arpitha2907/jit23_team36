@@ -10,6 +10,9 @@ from app.core.config import settings
 from app.services.languages import normalize_language_codes, tesseract_language
 
 pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
+# Normal pages take well under a minute. Past this Tesseract is stopped and the
+# document fails, so that one bad page can't hold up the queue.
+TIMEOUT_SECONDS = 300
 
 
 # Tesseract often reads the round "m" sign of these scripts as their digit
@@ -58,6 +61,7 @@ def run_ocr(image: np.ndarray, languages: str | list[str] | None = None) -> dict
         # tries to read the photo and pattern on a card as words.
         config="--psm 4",
         output_type=Output.DICT,
+        timeout=TIMEOUT_SECONDS,
     )
     words = []
     n = len(data["text"])
