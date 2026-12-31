@@ -157,6 +157,7 @@ def read_page(page_png: bytes, doc_type: str | None = None) -> dict:
         for text in line:
             words.append({"text": text, "line_num": number, "source": len(words)})
     words = field_extraction.annotate_field_labels(field_extraction.split_glued_labels(words))
+    words = document_context.attach_values_below(words, doc_type)
     texts = [w["text"] for w in words]
     lines = field_extraction.line_numbers(words)
     rule_flags, rule_suggestions = document_context.check_structured_values(words, doc_type)
