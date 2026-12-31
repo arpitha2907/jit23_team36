@@ -118,5 +118,5 @@ def test_glued_label_shares_the_box():
     label, value = split_glued_labels(
         [{"text": "DOB:15/08/1998", "left": 10, "width": 140}]
     )
-    assert (label["text"], label["left"], label["width"]) == ("DOB:", 10, 40)
-    assert (value["text"], value["left"], value["width"]) == ("15/08/1998", 50, 100)
+    assert (label["text"], label["left"], label["width"]) == ("DOB:", 10, 46)  # capitals are wide
+    assert (value["text"], value["left"], value["width"]) == ("15/08/1998", 56, 94)

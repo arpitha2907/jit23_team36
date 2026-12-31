@@ -12,6 +12,8 @@ from passlib.context import CryptContext
 
 from app.core.config import settings
 
+_EXAMPLE_VALUE = "replace-with"  # how .env.example marks values to fill in
+
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
@@ -21,6 +23,24 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
+
+
+def check_settings() -> None:
+    """Stop at startup, with a clear message, rather than sign logins with the
+    public example key or fail on the first upload."""
+    if settings.secret_key.startswith(_EXAMPLE_VALUE):
+        raise RuntimeError(
+            "SECRET_KEY in .env is still the example value. "
+            "Put a long random string there (see README, Environment Variables)"
+        )
+    _get_secret_key()
+    try:
+        get_fernet()
+    except ValueError as exc:
+        raise RuntimeError(
+            "ENCRYPTION_KEY in .env is not a valid key. "
+            "Generate one (see README, Environment Variables)"
+        ) from exc
 
 
 def _get_secret_key() -> str:

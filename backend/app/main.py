@@ -3,8 +3,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import auth, documents
 from app.core.config import settings
+from app.core.security import check_settings
 from app.db.database import initialize_schema
 
+check_settings()
 initialize_schema()
 
 app = FastAPI(

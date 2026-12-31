@@ -74,11 +74,15 @@ Copy `.env.example` to `.env` and configure the following values.
 | SECRET_KEY | Secret key used for JWT authentication |
 | ENCRYPTION_KEY | Fernet encryption key for secure document storage |
 
-Generate an encryption key:
+Generate both keys. This needs nothing but Python 3:
 
 ```bash
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+python3 -c "import secrets; print('SECRET_KEY=' + secrets.token_urlsafe(48))"
+python3 -c "import base64, os; print('ENCRYPTION_KEY=' + base64.urlsafe_b64encode(os.urandom(32)).decode())"
 ```
+
+The backend refuses to start while either one still has its example value. Keep
+`ENCRYPTION_KEY` safe: uploaded documents can't be opened without it.
 
 No external API keys are required.
 
@@ -245,6 +249,9 @@ needs_review ──submit──> pending_approval ──approve──> approved 
 | `/documents/upload` | POST | Upload a document image with `doc_type` and `ocr_languages` (for example `eng`, `hin`, or `eng+hin`) |
 | `/documents/{id}/status` | GET | Check processing status |
 | `/documents/{id}/result` | GET | OCR results and suggestions |
+| `/documents/{id}/preview-image` | GET | The page with corrections, or as scanned with `corrected=false` |
+| `/documents/{id}/original-image` | GET | The whole photo as uploaded |
+| `/documents/{id}/read-with-ai` | POST | Read a handwritten page, if enabled (editor) |
 | `/documents/{id}/correct` | POST | Save corrections (editor) |
 | `/documents/{id}/submit` | POST | Send for approval (editor) |
 | `/documents/{id}/approve` | POST | Approve (approver) |
@@ -316,11 +323,14 @@ The project supports:
 
 Suggested corrections are generated using:
 
-- Dictionary candidates
+- Dictionary candidates (American, plus common British and Indian government words)
 - Edit-distance matching
 - BERT contextual predictions
 
-Corrections are **never applied automatically**.
+Corrections are **never applied automatically**. The one exception is part of
+reading the page: Tesseract often reads the Kannada, Telugu and Malayalam "m"
+sign (such as `ಂ`) as the digit zero that looks the same (`೦`). Inside a word that
+is always a misreading, so it is put right before the checks. Numbers are left alone.
 
 An editor decides on the flagged words, and an approver signs off the result.
 

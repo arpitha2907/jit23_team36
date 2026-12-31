@@ -7,6 +7,26 @@ import { AlertIcon, CheckCircleIcon, CloseIcon, ImageIcon, InfoIcon, UploadIcon 
 // generously so a slow first run doesn't look like a failure.
 const POLL_INTERVAL_MS = 2000
 const POLL_ATTEMPTS = 90 // ~3 minutes
+const MAX_POLL_ERRORS = 5 // in a row
+
+// Formats the server reads. Naming them also makes iPhones send JPEG, not HEIC.
+const ACCEPTED_TYPES = ['image/png', 'image/jpeg', 'image/tiff', 'image/bmp']
+
+const LANGUAGES = [
+  ['asm', 'Assamese'],
+  ['ben', 'Bengali'],
+  ['guj', 'Gujarati'],
+  ['hin', 'Hindi'],
+  ['kan', 'Kannada'],
+  ['mal', 'Malayalam'],
+  ['mar', 'Marathi'],
+  ['ori', 'Odia'],
+  ['pan', 'Punjabi'],
+  ['san', 'Sanskrit'],
+  ['tam', 'Tamil'],
+  ['tel', 'Telugu'],
+  ['urd', 'Urdu'],
+]
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`
@@ -47,8 +67,24 @@ export default function Upload({ onProcessed }) {
 
   async function pollUntilReady(id) {
     setPendingId(id)
+    let errors = 0
     for (let i = 0; i < POLL_ATTEMPTS; i++) {
-      const { status } = await getStatus(id)
+      let status = 'processing'
+      try {
+        status = (await getStatus(id)).status
+        errors = 0
+      } catch (err) {
+        // The upload itself worked, so a brief hiccup must not end the wait.
+        if (cancelled.current) return
+        errors += 1
+        if (err?.response || errors >= MAX_POLL_ERRORS) {
+          setMessage({
+            tone: 'error',
+            text: `The file was uploaded, but its progress can’t be checked. ${errorText(err)} Then select “Check again”; there is no need to re-upload.`,
+          })
+          return
+        }
+      }
       if (cancelled.current) return
       if (status === 'failed') {
         setMessage({
@@ -109,8 +145,8 @@ export default function Upload({ onProcessed }) {
 
   function selectFile(candidate) {
     if (!candidate) return
-    if (!candidate.type.startsWith('image/')) {
-      setMessage({ tone: 'error', text: 'That file is not an image. Choose a PNG, JPG or TIFF scan.' })
+    if (!ACCEPTED_TYPES.includes(candidate.type)) {
+      setMessage({ tone: 'error', text: 'That file type isn’t supported. Choose a PNG, JPG, TIFF or BMP image.' })
       return
     }
     setFile(candidate)
@@ -162,14 +198,14 @@ export default function Upload({ onProcessed }) {
             <UploadIcon className="dropzone__icon" width={28} height={28} />
             <span className="dropzone__title">Drag a scan here, or browse files</span>
             <span className="text-sm muted" id="upload-hint">
-              PNG, JPG or TIFF · one page per upload
+              PNG, JPG, TIFF or BMP · one page per upload
             </span>
             <input
               ref={inputRef}
               id="document-file"
               className="dropzone__input"
               type="file"
-              accept="image/*"
+              accept={ACCEPTED_TYPES.join(',')}
               aria-describedby="upload-hint"
               onChange={(e) => selectFile(e.target.files?.[0])}
             />
@@ -233,23 +269,20 @@ export default function Upload({ onProcessed }) {
             disabled={busy}
           >
             <option value="eng">English</option>
-            <option value="asm">Assamese</option>
-            <option value="ben">Bengali</option>
-            <option value="guj">Gujarati</option>
-            <option value="hin">Hindi</option>
-            <option value="kan">Kannada</option>
-            <option value="mal">Malayalam</option>
-            <option value="mar">Marathi</option>
-            <option value="ori">Odia</option>
-            <option value="pan">Punjabi</option>
-            <option value="san">Sanskrit</option>
-            <option value="tam">Tamil</option>
-            <option value="tel">Telugu</option>
-            <option value="urd">Urdu</option>
-            <option value="eng+hin">English + Hindi</option>
-            <option value="eng+mar">English + Marathi</option>
-            <option value="eng+tam">English + Tamil</option>
-            <option value="eng+tel">English + Telugu</option>
+            <optgroup label="English and another language">
+              {LANGUAGES.map(([code, name]) => (
+                <option key={code} value={`eng+${code}`}>
+                  English + {name}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="One language only">
+              {LANGUAGES.map(([code, name]) => (
+                <option key={code} value={code}>
+                  {name}
+                </option>
+              ))}
+            </optgroup>
           </select>
           <span className="text-xs muted">
             Choose the script used on the scan. Mixed selections support common English + native-language documents.

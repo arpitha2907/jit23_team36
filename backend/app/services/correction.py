@@ -30,6 +30,17 @@ def _clean_contextual_candidates(candidates: list) -> list:
     return cleaned
 
 
+def _styled_like(token: str, candidate: str) -> str:
+    """The dictionary and BERT answer in lowercase without punctuation, so
+    "Certficate," -> "certificate" would lose the capital and the comma."""
+    before, word, after = nlp_check.split_punctuation(token)
+    if len(word) > 1 and word.isupper():
+        candidate = candidate.upper()
+    elif word[:1].isupper():
+        candidate = candidate[:1].upper() + candidate[1:]
+    return before + candidate + after
+
+
 def suggest_corrections(
     sentence_tokens: list,
     index: int,
@@ -88,7 +99,10 @@ def suggest_corrections(
     # Optional GPT candidates (llm_correction.py) go first: they see the whole
     # line and are told to leave valid words alone, so they are the most
     # targeted -- and the reviewer still approves every suggestion.
-    for candidate in (llm_candidates or []) + spell_candidates + contextual_candidates:
+    local_candidates = [
+        _styled_like(token, c) for c in spell_candidates + contextual_candidates
+    ]
+    for candidate in (llm_candidates or []) + local_candidates:
         key = candidate.lower()
         if not candidate or key == token.lower() or key in seen:
             continue

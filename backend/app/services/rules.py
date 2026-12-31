@@ -20,6 +20,8 @@ _DIGIT_TO_LETTER = {"0": "O", "1": "I", "5": "S", "8": "B"}
 # L = letter, D = digit.
 _POSITIONS = {"pan": "LLLLLDDDDL", "passport": "LDDDDDDD"}
 
+# House and file numbers such as "B-12/4" really do start with a letter.
+_LETTER_PREFIX = re.compile(r"[A-Z][-/]\d")
 _MOSTLY_DIGIT_LOOKALIKE = re.compile(r"^[\dOolI|SB/\-]{4,}$")
 _DIGIT_LOOKALIKE = re.compile(r"[\dOolI|SB/.\-]+")
 
@@ -98,4 +100,6 @@ def rule_flag(token: str) -> bool:
         return False
     if not any(ch.isdigit() for ch in stripped):
         return False  # an all-letter word such as "BOSS"
+    if _LETTER_PREFIX.match(stripped):
+        return False
     return any(ch in CONFUSABLES for ch in stripped)

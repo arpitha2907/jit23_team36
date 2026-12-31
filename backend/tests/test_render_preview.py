@@ -190,3 +190,28 @@ def test_text_is_clipped_to_the_page_and_freak_sizes_are_not_drawn():
     assert (x0, y0) >= (0, 0) and x1 <= 400 and y1 <= 80
     piled = "e" + "\u0301" * 400 + "m" * 400
     assert render_preview._text_coverage(canvas, piled, font, 1.0, 20, 60, 0) == (None, None)
+
+
+@pytest.mark.parametrize("label, value, new", [
+    ("DOB:", "31/02/1998", "21/02/1998"), ("Name:", "Rarnesh", "Ramesh"), ("Sex:", "Ma1e", "Male"),
+])
+def test_correcting_a_value_leaves_a_label_printed_against_it(label, value, new):
+    from app.services import field_extraction
+
+    font = render_preview._get_font(34)
+    page = Image.new("RGB", (600, 120), "white")
+    ImageDraw.Draw(page).text((40, 40), label + value, fill="black", font=font)
+    left, top, right, bottom = font.getbbox(label + value)
+    word = {"text": label + value, "left": 40 + left, "top": 40 + top,
+            "width": right - left, "height": bottom - top}
+    split = field_extraction.split_glued_labels([word])[1]
+    buffer = io.BytesIO()
+    page.save(buffer, "PNG")
+    image = render_preview.render_layout_image(
+        600, 120, [{**split, "text": new, "old_text": value, "glued_left": True}], buffer.getvalue()
+    )
+    after = np.array(Image.open(io.BytesIO(image)).convert("L"))
+    before = np.array(page.convert("L"))
+    label_end = 40 + int(font.getbbox(label)[2])
+    assert (after[:, :label_end] == before[:, :label_end]).all()
+    assert (after[:, label_end:] != before[:, label_end:]).any()
