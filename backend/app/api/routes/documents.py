@@ -2,11 +2,11 @@ import json
 import logging
 import os
 import re
-import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, joinedload
@@ -45,8 +45,11 @@ _IMAGE_SIGNATURES = (
 
 
 # Each document needs over 1 GB while its words are scored, so a burst of
-# uploads waits its turn instead of running the server out of memory.
-_PROCESSING_SLOTS = threading.BoundedSemaphore(2)
+# uploads waits its turn instead of running the server out of memory. These
+# threads are separate from the ones that answer requests.
+_PROCESSING = ThreadPoolExecutor(max_workers=2, thread_name_prefix="processing")
+# So one account can't fill the queue for everyone else.
+_MAX_UNFINISHED_PER_USER = 10
 _AI_READ_LOCK = 710_001  # arbitrary; identifies the lock in PostgreSQL
 
 
@@ -81,70 +84,90 @@ def _field(f: dict) -> models.DocumentField:
     )
 
 
+def _store_result(db: Session, document_id: uuid.UUID, result: dict | None, detail: str) -> None:
+    """Save a finished pipeline run; result is None if it failed."""
+    doc = (
+        db.query(models.Document)
+        .filter(
+            models.Document.id == document_id,
+            models.Document.status == models.DocumentStatus.processing,
+        )
+        .with_for_update()
+        .first()
+    )
+    if doc is None:  # already marked failed, so its result is no longer wanted
+        return
+    if result is None:
+        doc.status = models.DocumentStatus.failed
+    else:
+        doc.raw_ocr_text = result["raw_text"]
+        doc.status = models.DocumentStatus.needs_review
+        doc.image_width = result["image_width"]
+        doc.image_height = result["image_height"]
+        doc.page_matrix = json.dumps(result["page_matrix"])
+        doc.cropped = result["cropped"]
+        doc.fields = [_field(f) for f in result["fields"]]
+    db.add(
+        models.AuditLog(
+            document_id=doc.id,
+            user_id=doc.owner_id,
+            action=models.AuditAction.process,
+            detail=detail,
+        )
+    )
+    db.commit()
+
+
 def _run_pipeline_and_store(
     document_id: uuid.UUID,
     image_path: str,
     doc_type: str,
     ocr_languages: str,
 ) -> None:
-    """Runs in a background task with its own DB session."""
-    db = SessionLocal()
+    """Runs on a processing worker. The database is only used once the slow
+    part is over, so documents being read don't hold connections."""
     try:
-        doc = db.query(models.Document).filter(models.Document.id == document_id).first()
-        if doc is None:
-            return
         try:
-            with _PROCESSING_SLOTS:
-                result = pipeline.process_document(
-                    image_path,
-                    doc_type=doc_type,
-                    ocr_languages=ocr_languages,
-                )
-            doc.raw_ocr_text = result["raw_text"]
-            doc.status = models.DocumentStatus.needs_review
-            doc.image_width = result["image_width"]
-            doc.image_height = result["image_height"]
-            doc.page_matrix = json.dumps(result["page_matrix"])
-            doc.cropped = result["cropped"]
-            doc.fields = [_field(f) for f in result["fields"]]
-            db.add(
-                models.AuditLog(
-                    document_id=doc.id,
-                    user_id=doc.owner_id,
-                    action=models.AuditAction.process,
-                    detail="Automated pipeline completed",
-                )
+            result = pipeline.process_document(
+                image_path, doc_type=doc_type, ocr_languages=ocr_languages
             )
-            db.commit()
+            with SessionLocal() as db:
+                _store_result(db, document_id, result, "Automated pipeline completed")
         except Exception as exc:  # noqa: BLE001 - surface any pipeline failure to the audit log
             # Only the error type: messages can quote text from the document.
-            logger.error("Processing document %s failed: %s", document_id, type(exc).__name__)
-            db.rollback()  # the session is unusable if the failure was a DB error
-            doc.status = models.DocumentStatus.failed
-            db.add(
-                models.AuditLog(
-                    document_id=doc.id,
-                    user_id=doc.owner_id,
-                    action=models.AuditAction.process,
-                    detail=f"Pipeline failed ({type(exc).__name__})",
-                )
-            )
-            db.commit()
+            error = type(exc).__name__
+            logger.error("Processing document %s failed: %s", document_id, error)
+            with SessionLocal() as db:
+                _store_result(db, document_id, None, f"Pipeline failed ({error})")
+    except Exception as exc:  # noqa: BLE001 - nothing reads the worker's outcome
+        logger.error("Could not record document %s: %s", document_id, type(exc).__name__)
     finally:
-        db.close()
         if os.path.exists(image_path):
             os.remove(image_path)
 
 
 @router.post("/upload", response_model=schemas.DocumentOut)
 def upload_document(
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     doc_type: schemas.DocumentType = Form(schemas.DocumentType.generic),
     ocr_languages: str = Form(settings.ocr_languages),
     db: Session = Depends(get_db),
     user: models.User = Depends(require_role(models.UserRole.editor)),
 ):
+    unfinished = (
+        db.query(models.Document)
+        .filter(
+            models.Document.owner_id == user.id,
+            models.Document.status == models.DocumentStatus.processing,
+        )
+        .count()
+    )
+    if unfinished >= _MAX_UNFINISHED_PER_USER:
+        raise HTTPException(
+            status_code=429,
+            detail=f"{unfinished} of your documents are still processing. "
+            "Wait for one to finish, then upload again.",
+        )
     doc_id = uuid.uuid4()
     raw_bytes = file.file.read(settings.max_upload_size_bytes + 1)
     if len(raw_bytes) > settings.max_upload_size_bytes:
@@ -169,7 +192,7 @@ def upload_document(
     storage.save_encrypted_file(raw_bytes, encrypted_path)
 
     # OpenCV/Tesseract need a real file path; stage a plaintext temp copy
-    # that background processing deletes immediately afterward. The
+    # that the processing worker deletes immediately afterward. The
     # permanent artifact on disk (encrypted_path) is always encrypted.
     # Named purely from the server-generated doc_id -- never the
     # client-supplied filename -- to rule out path traversal.
@@ -198,7 +221,7 @@ def upload_document(
     db.commit()
     db.refresh(doc)
 
-    background_tasks.add_task(
+    _PROCESSING.submit(
         _run_pipeline_and_store,
         doc_id,
         temp_path,
@@ -217,7 +240,6 @@ def list_documents(
     user: models.User = Depends(get_current_user),
 ):
     """Editors see their own documents; approvers see all."""
-    recovery.fail_abandoned(db)
     field = models.DocumentField
     counts = (
         db.query(
@@ -278,12 +300,7 @@ def _identity(user: models.User | None, viewer: models.User) -> str | None:
 
 
 @router.get("/{document_id}/status")
-def get_status(
-    doc: models.Document = Depends(require_document_access()),
-    db: Session = Depends(get_db),
-):
-    if doc.status == models.DocumentStatus.processing:
-        recovery.fail_abandoned(db)
+def get_status(doc: models.Document = Depends(require_document_access())):
     return {"status": doc.status}
 
 

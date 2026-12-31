@@ -180,6 +180,7 @@ python -m venv .venv
 
 pip install -r requirements.txt
 
+python -m app.manage fail-interrupted   # uploads cut off by the last shutdown
 uvicorn app.main:app --reload
 ```
 

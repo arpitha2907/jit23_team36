@@ -284,7 +284,7 @@ def test_malformed_document_id_is_a_client_error(client, sign_in):
     assert resp.status_code == 422
 
 
-def test_interrupted_processing_is_reported_as_failed(client, db_session, sign_in):
+def test_a_long_wait_in_the_queue_is_not_a_failure(client, db_session, sign_in):
     owner = sign_in("editor")
     doc = models.Document(
         owner_id=uuid.UUID(owner["id"]), original_filename="x.png",
@@ -294,7 +294,7 @@ def test_interrupted_processing_is_reported_as_failed(client, db_session, sign_i
     db_session.add(doc)
     db_session.commit()
     resp = client.get(f"/documents/{doc.id}/status", headers=owner["headers"])
-    assert resp.json()["status"] == "failed"
+    assert resp.json()["status"] == "processing"
 
 
 def test_user_management_is_approver_only(client, sign_in):
@@ -501,15 +501,12 @@ def test_interrupted_documents_fail_at_the_next_start(db_session, tmp_path, monk
     db_session.flush()
     doc = models.Document(
         id=uuid.uuid4(), owner_id=owner.id, original_filename="a.png", encrypted_image_path="x",
-        created_at=datetime.utcnow() - timedelta(minutes=5),
     )
     db_session.add(doc)
     db_session.commit()
     working_copy = tmp_path / f"{doc.id}.tmp"
     working_copy.write_bytes(b"x")
 
-    recovery.fail_abandoned(db_session)
-    assert doc.status == models.DocumentStatus.processing  # may still be running
-    assert recovery.fail_abandoned(db_session, older_than=timedelta(0)) >= 1
+    assert recovery.fail_abandoned(db_session) >= 1
     assert doc.status == models.DocumentStatus.failed
     assert not working_copy.exists()
