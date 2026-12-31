@@ -11,7 +11,6 @@ The Docker image also runs `fail-interrupted` before each server start.
 """
 import argparse
 import sys
-from datetime import timedelta
 
 from app.db import models
 from app.db.database import SessionLocal, initialize_schema
@@ -42,7 +41,7 @@ def main() -> int:
     initialize_schema()
     with SessionLocal() as db:
         if args.command == "fail-interrupted":
-            count = fail_abandoned(db, older_than=timedelta(0))
+            count = fail_abandoned(db)
             if count:
                 print(f"Marked {count} interrupted document(s) as failed")
             return 0
