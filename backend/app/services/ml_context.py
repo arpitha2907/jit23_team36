@@ -7,11 +7,11 @@ call masks exactly the target word (`is_split_into_words=True` collapses
 it to a single [MASK] regardless of how many wordpieces it would normally
 split into) and reads the model's prediction at that position.
 
-Model weights are loaded lazily, once per process, as a module-level
-singleton. English documents use the configured BERT model; Indic and mixed
+Model weights are loaded lazily, once per process and model. English documents use the configured BERT model; Indic and mixed
 documents use the configured Indic model. The first document for a model can
 download weights, which is why the frontend polls generously on a first run.
 """
+import threading
 from typing import List, Optional
 
 import torch
@@ -23,20 +23,21 @@ DEFAULT_BATCH_SIZE = 8
 CONTEXT_WINDOW = 64  # words kept each side of the masked token
 MAX_SEQ_LEN = 512
 
-_tokenizer = None
-_model = None
-_loaded_model_name = None
+_models: dict = {}
+_load_lock = threading.Lock()
 
 
 def _get_model(language_codes=None):
-    global _tokenizer, _model, _loaded_model_name
     model_name = settings.model_name_for_languages(language_codes)
-    if _model is None or _loaded_model_name != model_name:
-        _tokenizer = AutoTokenizer.from_pretrained(model_name)
-        _model = AutoModelForMaskedLM.from_pretrained(model_name)
-        _model.eval()
-        _loaded_model_name = model_name
-    return _tokenizer, _model
+    # Documents are processed side by side, so one in English and one in
+    # Kannada must never end up with each other's tokenizer or model.
+    with _load_lock:
+        if model_name not in _models:
+            tokenizer = AutoTokenizer.from_pretrained(model_name)
+            model = AutoModelForMaskedLM.from_pretrained(model_name)
+            model.eval()
+            _models[model_name] = (tokenizer, model)
+        return _models[model_name]
 
 
 def _window(tokens: List[str], index: int):
@@ -59,9 +60,13 @@ def _masked_encoding(tokenizer, word_lists: List[List[str]]):
     )
 
 
-def _mask_positions(input_ids: torch.Tensor, mask_token_id: int) -> torch.Tensor:
-    """Column index of the [MASK] token in each row."""
-    return (input_ids == mask_token_id).float().argmax(dim=1)
+def _mask_positions(
+    input_ids: torch.Tensor, mask_token_id: int
+) -> tuple[torch.Tensor, list[bool]]:
+    """Column index of the [MASK] token in each row, and whether the row has
+    one: long words before it can push it past MAX_SEQ_LEN."""
+    is_mask = input_ids == mask_token_id
+    return is_mask.float().argmax(dim=1), is_mask.any(dim=1).tolist()
 
 
 def _mask_logits(model, encoding, mask_cols: torch.Tensor) -> torch.Tensor:
@@ -130,9 +135,11 @@ def batch_token_surprisal(
             target_ids.append(ids[0] if ids else tokenizer.unk_token_id)
 
         encoding = _masked_encoding(tokenizer, windows)
-        mask_cols = _mask_positions(encoding["input_ids"], mask_id)
+        mask_cols, has_mask = _mask_positions(encoding["input_ids"], mask_id)
         log_probs = torch.log_softmax(_mask_logits(model, encoding, mask_cols), dim=-1)
         for row, target_id in enumerate(target_ids):
+            if not has_mask[row]:
+                continue  # no signal, rather than the score of another position
             # Floor avoids -inf surprisal on a near-zero predicted probability.
             log_p = max(log_probs[row, target_id].item(), -30.0)
             surprisals[chunk_start + row] = -log_p
@@ -187,9 +194,11 @@ def batch_top_k_predictions(
         if not windows:
             continue
         encoding = _masked_encoding(tokenizer, [words for _, words in windows])
-        mask_cols = _mask_positions(encoding["input_ids"], tokenizer.mask_token_id)
+        mask_cols, has_mask = _mask_positions(encoding["input_ids"], tokenizer.mask_token_id)
         logits = _mask_logits(model, encoding, mask_cols)
         for row, (idx, _) in enumerate(windows):
+            if not has_mask[row]:
+                continue
             probs = torch.softmax(logits[row], dim=-1)
             top_ids = torch.topk(probs, k).indices.tolist()
             predictions[idx] = tokenizer.convert_ids_to_tokens(top_ids)

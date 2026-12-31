@@ -126,6 +126,27 @@ def _get_font(size: int, bold: bool = False, family: Optional[str] = None):
     return _font_cache[key]
 
 
+def text_width(text: str) -> float:
+    """Printed width of `text`, comparable between texts."""
+    return _get_font(100, family=_script_font(text)[0]).getlength(text)
+
+
+def _glued_edge(smooth: np.ndarray, box, edge: int) -> int:
+    """Two words printed without a space ("DOB:31/02/1998") share an estimated
+    `edge`. Move it to the nearest gap between letters."""
+    _, top, _, bottom = box
+    reach = max(int((bottom - top) * 0.6), 2)
+    start = max(edge - reach, 0)
+    ink = _ink_mask(smooth[max(top, 0) : bottom, start : edge + reach])
+    if ink is None:
+        return edge
+    blank = np.where(~ink.any(axis=0))[0]
+    if not len(blank):
+        return edge
+    gaps = np.split(blank, np.where(np.diff(blank) > 1)[0] + 1)
+    return start + min((int(g.mean()) for g in gaps), key=lambda x: abs(start + x - edge))
+
+
 def _box(w: dict):
     left = int(w.get("left") or 0)
     top = int(w.get("top") or 0)
@@ -267,16 +288,27 @@ def _stroke_width(coverage: np.ndarray) -> float:
     return 2.0 * float(ink.sum()) / outline if outline else 0.0
 
 
-def _measure_word(pixels: np.ndarray, smooth: np.ndarray, box) -> dict:
+def _measure_word(
+    pixels: np.ndarray, smooth: np.ndarray, box, glued_left=False, glued_right=False
+) -> dict:
     """Locates the old word's real glyphs around its OCR box and samples
     the ink color, paper tone/grain, body height, baseline and glyph
-    softness used to redraw it."""
+    softness used to redraw it. On a glued side another word starts right at
+    the box's edge, so nothing beyond it is touched."""
     height, width = smooth.shape
+    if glued_left:
+        box = (min(_glued_edge(smooth, box, box[0]), box[2] - 1), *box[1:])
+    if glued_right:
+        box = (*box[:2], max(_glued_edge(smooth, box, box[2]), box[0] + 1), box[3])
     bx0, by0, bx1, by1 = box
     grow_y = int((by1 - by0) * _SEARCH_GROW) + _ERASE_PADDING
     grow_x = int((by1 - by0) * _SEARCH_GROW_X) + _ERASE_PADDING
     x0, y0 = max(bx0 - grow_x, 0), max(by0 - grow_y, 0)
     x1, y1 = min(bx1 + grow_x, width), min(by1 + grow_y, height)
+    if glued_left:
+        x0 = max(bx0, 0)
+    if glued_right:
+        x1 = min(bx1, width)
     measured = {
         "region": (x0, y0, x1, y1),
         "erase": np.zeros((max(y1 - y0, 0), max(x1 - x0, 0)), np.uint8),
@@ -489,7 +521,8 @@ def render_layout_image(
     """`words`: list of dicts with left/top/width/height/text (only
     corrected words should be passed in -- unchanged OCR text is left as
     the real scanned pixels), and optionally old_text (what the scan
-    says there, to match its size), conf (OCR confidence, used to
+    says there, to match its size), glued_left/glued_right (another word
+    touches that side of the box), conf (OCR confidence, used to
     resolve overlapping boxes) and is_label_token (rendered in bold).
 
     `base_image_bytes`: the original scanned image, used as the
@@ -516,7 +549,10 @@ def render_layout_image(
     # A light median filter keeps scanner speckle from being mistaken for
     # glyph strokes when locating and measuring the old words.
     smooth = cv2.medianBlur(cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY), 3)
-    measures = [_measure_word(pixels, smooth, _box(w)) for w in render_words]
+    measures = [
+        _measure_word(pixels, smooth, _box(w), w.get("glued_left"), w.get("glued_right"))
+        for w in render_words
+    ]
 
     # Erase every old word before drawing any replacement, so one word's
     # inpainting can't smear a neighbor's freshly drawn text.

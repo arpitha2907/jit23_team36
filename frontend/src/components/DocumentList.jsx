@@ -5,6 +5,7 @@ import { AlertIcon, FileTextIcon } from './Icons'
 import StatusBadge from './StatusBadge'
 
 const PAGE_SIZE = 25
+const REFRESH_MS = 5000
 
 // Approvers start on the documents waiting for them.
 const DEFAULT_FILTER = { approver: 'pending_approval', editor: '' }
@@ -26,18 +27,33 @@ export default function DocumentList({ role, onOpen }) {
       })
     } catch (err) {
       setError(errorText(err, 'Could not load documents.'))
-      return []
+      return null
     }
   }, [filter, page])
 
   useEffect(() => {
     let current = true
     setDocuments(null)
-    load().then((rows) => current && setDocuments(rows))
+    load().then((rows) => current && setDocuments(rows ?? []))
     return () => {
       current = false
     }
   }, [load])
+
+  // Documents still processing change without the user doing anything.
+  useEffect(() => {
+    if (!documents?.some((d) => d.status === 'processing')) return
+    let current = true
+    const timer = window.setTimeout(async () => {
+      const rows = await load()
+      // Keep the list on screen if one refresh fails.
+      if (current) setDocuments((old) => rows ?? [...old])
+    }, REFRESH_MS)
+    return () => {
+      current = false
+      window.clearTimeout(timer)
+    }
+  }, [documents, load])
 
   const rows = documents?.slice(0, PAGE_SIZE)
 

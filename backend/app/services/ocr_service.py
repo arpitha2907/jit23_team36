@@ -1,5 +1,7 @@
 """Tesseract OCR wrapper that returns per-word text + confidence + position,
 which the error-detection layer needs (not just plain text)."""
+import re
+
 import numpy as np
 import pytesseract
 from pytesseract import Output
@@ -8,6 +10,26 @@ from app.core.config import settings
 from app.services.languages import normalize_language_codes, tesseract_language
 
 pytesseract.pytesseract.tesseract_cmd = settings.tesseract_cmd
+
+
+# Tesseract often reads the round "m" sign of these scripts as their digit
+# zero, which looks the same. (script letters and vowel signs, zero, sign)
+_ZERO_FOR_SIGN = [
+    (re.compile(f"(?<=[{letters}]){zero}(?![0-9{digits}])"), sign)
+    for letters, zero, digits, sign in (
+        ("\u0c85-\u0cb9\u0cbe-\u0ccc", "\u0ce6", "\u0ce6-\u0cef", "\u0c82"),  # Kannada
+        ("\u0c05-\u0c39\u0c3e-\u0c4c", "\u0c66", "\u0c66-\u0c6f", "\u0c02"),  # Telugu
+        ("\u0d05-\u0d39\u0d3e-\u0d4c", "\u0d66", "\u0d66-\u0d6f", "\u0d02"),  # Malayalam
+    )
+]
+
+
+def fix_zero_signs(text: str) -> str:
+    """Undo that misreading inside words. A zero straight after a letter and
+    not followed by a digit isn't a number, so real numbers stay as they are."""
+    for misread, sign in _ZERO_FOR_SIGN:
+        text = misread.sub(sign, text)
+    return text
 
 
 def validate_languages(languages: str | list[str] | None) -> str:
@@ -40,7 +62,7 @@ def run_ocr(image: np.ndarray, languages: str | list[str] | None = None) -> dict
     words = []
     n = len(data["text"])
     for i in range(n):
-        text = data["text"][i].strip()
+        text = fix_zero_signs(data["text"][i].strip())
         if not text:
             continue
         try:

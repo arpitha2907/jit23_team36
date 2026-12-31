@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import threading
 import uuid
 from datetime import datetime, timedelta
 
@@ -23,6 +24,7 @@ from app.services import (
     ocr_service,
     pipeline,
     preprocessing,
+    recovery,
     render_preview,
     review_workflow,
     storage,
@@ -42,9 +44,9 @@ _IMAGE_SIGNATURES = (
 )
 
 
-# Processing runs in memory, so a server restart abandons it. Anything this
-# old is reported as failed instead of "processing" forever.
-_PROCESSING_TIMEOUT = timedelta(minutes=30)
+# Each document needs over 1 GB while its words are scored, so a burst of
+# uploads waits its turn instead of running the server out of memory.
+_PROCESSING_SLOTS = threading.BoundedSemaphore(2)
 _AI_READ_LOCK = 710_001  # arbitrary; identifies the lock in PostgreSQL
 
 
@@ -56,36 +58,6 @@ def _download_stem(filename: str | None) -> str:
     stem = os.path.splitext(os.path.basename(filename or "document"))[0]
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
     return stem or "document"
-
-
-def _temp_path(document_id: uuid.UUID) -> str:
-    return os.path.join(settings.upload_dir, f"{document_id}.tmp")
-
-
-def _fail_abandoned(db: Session) -> None:
-    cutoff = datetime.utcnow() - _PROCESSING_TIMEOUT
-    abandoned = (
-        db.query(models.Document)
-        .filter(
-            models.Document.status == models.DocumentStatus.processing,
-            models.Document.created_at < cutoff,
-        )
-        .all()
-    )
-    for doc in abandoned:
-        doc.status = models.DocumentStatus.failed
-        db.add(
-            models.AuditLog(
-                document_id=doc.id,
-                action=models.AuditAction.process,
-                detail="Processing was interrupted; upload the document again",
-            )
-        )
-        # The unencrypted working copy must not outlive processing.
-        if os.path.exists(_temp_path(doc.id)):
-            os.remove(_temp_path(doc.id))
-    if abandoned:
-        db.commit()
 
 
 def _field(f: dict) -> models.DocumentField:
@@ -122,11 +94,12 @@ def _run_pipeline_and_store(
         if doc is None:
             return
         try:
-            result = pipeline.process_document(
-                image_path,
-                doc_type=doc_type,
-                ocr_languages=ocr_languages,
-            )
+            with _PROCESSING_SLOTS:
+                result = pipeline.process_document(
+                    image_path,
+                    doc_type=doc_type,
+                    ocr_languages=ocr_languages,
+                )
             doc.raw_ocr_text = result["raw_text"]
             doc.status = models.DocumentStatus.needs_review
             doc.image_width = result["image_width"]
@@ -200,7 +173,7 @@ def upload_document(
     # permanent artifact on disk (encrypted_path) is always encrypted.
     # Named purely from the server-generated doc_id -- never the
     # client-supplied filename -- to rule out path traversal.
-    temp_path = _temp_path(doc_id)
+    temp_path = recovery.temp_path(doc_id)
     with open(temp_path, "wb") as f:
         f.write(raw_bytes)
 
@@ -244,7 +217,7 @@ def list_documents(
     user: models.User = Depends(get_current_user),
 ):
     """Editors see their own documents; approvers see all."""
-    _fail_abandoned(db)
+    recovery.fail_abandoned(db)
     field = models.DocumentField
     counts = (
         db.query(
@@ -310,7 +283,7 @@ def get_status(
     db: Session = Depends(get_db),
 ):
     if doc.status == models.DocumentStatus.processing:
-        _fail_abandoned(db)
+        recovery.fail_abandoned(db)
     return {"status": doc.status}
 
 
@@ -416,6 +389,10 @@ def _render(doc: models.Document, corrected: bool = True) -> bytes:
             status_code=500, detail="The stored scan could not be opened"
         ) from None
 
+    # Sides where a "label:value" word was split in two share an exact edge.
+    placed = [f for f in doc.fields if f.left is not None]
+    starts = {(f.left, f.top, f.height) for f in placed}
+    ends = {(f.left + f.width, f.top, f.height) for f in placed}
     words = [
         {
             "text": f.accepted_correction,
@@ -426,9 +403,11 @@ def _render(doc: models.Document, corrected: bool = True) -> bytes:
             "height": f.height,
             "is_label_token": f.is_label_token,
             "conf": f.ocr_confidence,
+            "glued_left": (f.left, f.top, f.height) in ends,
+            "glued_right": (f.left + f.width, f.top, f.height) in starts,
         }
-        for f in doc.fields
-        if corrected and f.left is not None and f.accepted_correction
+        for f in placed
+        if corrected and f.accepted_correction
     ]
     return render_preview.render_layout_image(
         doc.image_width, doc.image_height, words, base_image_bytes=base_image_bytes

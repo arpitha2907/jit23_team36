@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { errorText, submitCorrections, submitForApproval } from '../api'
 import { AlertIcon, CheckCircleIcon, CheckIcon } from './Icons'
 
@@ -36,8 +36,8 @@ function decisionFor(field, unsaved) {
 
 export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
   const editable = result.allowed_actions.includes('correct')
-  const [unsaved, setUnsaved] = useState({})
-  const [typed, setTyped] = useState({})
+  const [decided, setDecided] = useState({})
+  const [typed, setTyped] = useState({}) // text in the boxes, cleared by "Use"
   const [note, setNote] = useState('')
   const [flaggedOnly, setFlaggedOnly] = useState(true)
   const [query, setQuery] = useState('')
@@ -45,12 +45,25 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
 
+  // Text left in a box without pressing "Use" still counts: it would otherwise
+  // be thrown away without a word when the document is saved or sent.
+  const unsaved = useMemo(() => {
+    const next = { ...decided }
+    for (const [id, text] of Object.entries(typed)) {
+      if (text.trim()) next[id] = { field_id: id, accept: true, corrected_value: text.trim() }
+    }
+    return next
+  }, [decided, typed])
+
   const fields = result.fields
   const flagged = fields.filter((f) => f.flagged)
   const undecided = flagged.filter((f) => !decisionFor(f, unsaved)).length
   // One checked word is enough to send; the approver sees what was skipped.
   const canSubmit = flagged.length === 0 || fields.some((f) => decisionFor(f, unsaved))
   const unsavedCount = Object.keys(unsaved).length
+  const locked = Boolean(busy) // a decision made while saving would be lost
+
+  useEffect(() => onUnsavedChange(unsavedCount > 0), [unsavedCount, onUnsavedChange])
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -61,23 +74,22 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
     )
   }, [fields, flaggedOnly, query])
 
-  function update(next) {
-    setUnsaved(next)
-    onUnsavedChange(Object.keys(next).length > 0)
+  function type(field, text) {
+    setTyped((prev) => ({ ...prev, [field.id]: text }))
     setMessage('')
   }
 
   function decide(field, value) {
-    update({
-      ...unsaved,
+    setDecided((prev) => ({
+      ...prev,
       [field.id]: { field_id: field.id, accept: value !== null, corrected_value: value },
-    })
+    }))
+    type(field, '')
   }
 
   function undo(field) {
-    const next = { ...unsaved }
-    delete next[field.id]
-    update(next)
+    setDecided(({ [field.id]: _removed, ...rest }) => rest)
+    type(field, '')
   }
 
   async function save(thenSubmit) {
@@ -87,8 +99,9 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
       let updated = result
       if (unsavedCount) {
         updated = await submitCorrections(result.id, Object.values(unsaved))
-        update({})
+        setDecided({})
         setTyped({})
+        setMessage('')
         onUpdated(updated)
       }
       if (thenSubmit) {
@@ -209,6 +222,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                                   key={s}
                                   type="button"
                                   className="btn btn--sm chip-btn"
+                                  disabled={locked}
                                   aria-pressed={decision?.corrected_value === s}
                                   aria-label={`Replace “${f.token}” with “${s}”`}
                                   onClick={() => decide(f, s)}
@@ -219,6 +233,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                               <button
                                 type="button"
                                 className="btn btn--sm"
+                                disabled={locked}
                                 aria-pressed={decision?.accept === false}
                                 aria-label={`Keep “${f.token}” as scanned`}
                                 onClick={() => decide(f, null)}
@@ -241,11 +256,10 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                                 aria-label={`Correct value for “${f.token}”`}
                                 placeholder="Or type the correct value"
                                 value={typed[f.id] ?? ''}
-                                onChange={(e) =>
-                                  setTyped((prev) => ({ ...prev, [f.id]: e.target.value }))
-                                }
+                                disabled={locked}
+                                onChange={(e) => type(f, e.target.value)}
                               />
-                              <button type="submit" className="btn btn--sm" disabled={!typedValue}>
+                              <button type="submit" className="btn btn--sm" disabled={locked || !typedValue}>
                                 Use
                               </button>
                             </form>
@@ -260,7 +274,7 @@ export default function ReviewTable({ result, onUpdated, onUnsavedChange }) {
                               ? 'Not checked yet'
                               : ''}
                           {decision && !decision.saved && (
-                            <button type="button" className="link-btn" onClick={() => undo(f)}>
+                            <button type="button" className="link-btn" disabled={locked} onClick={() => undo(f)}>
                               Undo
                               <span className="sr-only"> decision for “{f.token}”</span>
                             </button>

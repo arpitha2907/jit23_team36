@@ -11,6 +11,8 @@ import difflib
 import re
 from typing import List, Optional, Tuple
 
+from app.services.render_preview import text_width
+
 # Default set of field labels commonly found on government ID documents.
 # Extend/override this list per document type as needed.
 KNOWN_LABELS = [
@@ -45,6 +47,16 @@ KNOWN_LABELS = [
     "Husband's Name",
 ]
 
+# Too short and common to recognize without a colon ("Date of hearing ...").
+_COLON_ONLY_LABELS = ["Date", "PIN", "Postal Code"]
+# Worth finding even behind other words ("Ramesh Kumar DOB: 31/02/1998"),
+# because the value has a format to check.
+_FORMAT_LABELS = [
+    "Date of Birth", "DOB", "Date of Issue", "Date of Expiry", "Aadhaar Number",
+    "Aadhaar No", "PAN", "PAN Number", "PAN No", "Permanent Account Number",
+    "Passport Number", "Passport No", "PIN Code",
+]
+
 # High enough that prose doesn't become a label ("General" ~ "Gender" is 0.77).
 _MATCH_THRESHOLD = 0.8
 # Labels shorter than this must match exactly ("Plan" ~ "PAN" is 0.86).
@@ -60,7 +72,7 @@ _GLUED_LABEL = re.compile(r"([^\d:]*:)([^/\s].*)")
 
 def split_glued_labels(words: List[dict]) -> List[dict]:
     """Splits "label:value" words in two, so the value gets checked instead
-    of being swallowed by its label. Box widths are shared by text length."""
+    of being swallowed by its label. The box is shared by printed width."""
     result = []
     for w in words:
         match = _GLUED_LABEL.fullmatch(w["text"])
@@ -68,7 +80,8 @@ def split_glued_labels(words: List[dict]) -> List[dict]:
             result.append(w)
             continue
         label, value = match.groups()
-        label_width = round((w.get("width") or 0) * len(label) / len(w["text"]))
+        share = text_width(label) / max(text_width(label) + text_width(value), 1)
+        label_width = round((w.get("width") or 0) * share)
         result.append({**w, "text": label, "width": label_width})
         result.append(
             {
@@ -114,11 +127,24 @@ def _similarity(text: str, label: str) -> float:
     return difflib.SequenceMatcher(None, text.lower(), label.lower()).ratio()
 
 
+def _ending_label(texts: List[str], known_labels: List[str]) -> Optional[Tuple[int, str]]:
+    """(number of words, label) of the known label these words end with."""
+    best = None
+    for length in range(1, min(_MAX_LABEL_TOKENS + 1, len(texts)) + 1):
+        text = " ".join(texts[-length:]).strip(" :")
+        for known in known_labels:
+            ratio = _similarity(text, known)
+            if ratio >= _MATCH_THRESHOLD and (best is None or ratio > best[0]):
+                best = (ratio, length, known)
+    return best and best[1:]
+
+
 def _find_colon_labels(
     line_indices: List[int], words: List[dict]
 ) -> List[Tuple[int, int, str]]:
     """(start, end, label) positions of every "Label:" on the line. The first
-    may be any short phrase; later ones must be known labels, so that a line
+    may be any short phrase, unless it ends with a label whose value has a fixed
+    format; later ones must be known labels, so that a line
     such as "DOB: 15/08/1998 Gender: Male" yields two separate fields."""
     labels: List[Tuple[int, int, str]] = []
     for pos, idx in enumerate(line_indices):
@@ -128,19 +154,17 @@ def _find_colon_labels(
         previous_end = labels[-1][1] if labels else 0
         texts = [words[i]["text"] for i in line_indices[previous_end:end]]
         if not labels:
+            found = _ending_label(texts, _FORMAT_LABELS)
+            if found and found[0] < len(texts):
+                labels.append((end - found[0], end, found[1]))
+                continue
             text = " ".join(texts).strip(" :")
             if text and len(texts) <= _MAX_COLON_LABEL_TOKENS:
                 labels.append((0, end, text))
             continue
-        best = None
-        for length in range(1, min(_MAX_LABEL_TOKENS + 1, len(texts)) + 1):
-            text = " ".join(texts[-length:]).strip(" :")
-            for known in KNOWN_LABELS:
-                ratio = _similarity(text, known)
-                if ratio >= _MATCH_THRESHOLD and (best is None or ratio > best[0]):
-                    best = (ratio, end - length, known)
-        if best:
-            labels.append((best[1], end, best[2]))
+        found = _ending_label(texts, KNOWN_LABELS + _COLON_ONLY_LABELS)
+        if found:
+            labels.append((end - found[0], end, found[1]))
     return labels
 
 

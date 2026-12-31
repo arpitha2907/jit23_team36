@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.security import hash_password
 from app.db import models
 from app.db.database import initialize_schema
-from app.services import handwriting
+from app.services import handwriting, recovery
 from app.services.accounts import AmbiguousEmail
 
 PASSWORD = "correct-horse"
@@ -492,3 +492,24 @@ def test_real_words_in_any_script_are_accepted(client, document, value):
     result = _correct(client, document, document["owner"], 0, value)
     assert result.status_code == 200
     assert result.json()["fields"][0]["accepted_correction"] == value
+
+
+def test_interrupted_documents_fail_at_the_next_start(db_session, tmp_path, monkeypatch):
+    monkeypatch.setattr(recovery.settings, "upload_dir", str(tmp_path))
+    owner = models.User(email=f"{uuid.uuid4()}@example.com", hashed_password="x")
+    db_session.add(owner)
+    db_session.flush()
+    doc = models.Document(
+        id=uuid.uuid4(), owner_id=owner.id, original_filename="a.png", encrypted_image_path="x",
+        created_at=datetime.utcnow() - timedelta(minutes=5),
+    )
+    db_session.add(doc)
+    db_session.commit()
+    working_copy = tmp_path / f"{doc.id}.tmp"
+    working_copy.write_bytes(b"x")
+
+    recovery.fail_abandoned(db_session)
+    assert doc.status == models.DocumentStatus.processing  # may still be running
+    assert recovery.fail_abandoned(db_session, older_than=timedelta(0)) >= 1
+    assert doc.status == models.DocumentStatus.failed
+    assert not working_copy.exists()

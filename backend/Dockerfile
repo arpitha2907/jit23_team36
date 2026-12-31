@@ -36,4 +36,5 @@ ENV UPLOAD_DIR=/data/uploads
 RUN mkdir -p /data/uploads
 
 EXPOSE 8000
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Nothing can still be processing before the server starts.
+CMD ["sh", "-c", "python -m app.manage fail-interrupted && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
