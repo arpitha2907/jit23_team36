@@ -67,9 +67,10 @@ def process_document(
     words = field_extraction.annotate_field_labels(
         field_extraction.split_glued_labels(ocr_words)
     )
+    normalized_doc_type = document_context.normalize_document_type(doc_type)
+    words = document_context.attach_values_below(words, normalized_doc_type)
     tokens = [w["text"] for w in words]
     lines = field_extraction.line_numbers(words)
-    normalized_doc_type = document_context.normalize_document_type(doc_type)
 
     # Structured fields get deterministic validators.  Only values where
     # language context is meaningful are sent through the expensive model.

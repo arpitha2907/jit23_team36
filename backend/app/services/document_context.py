@@ -93,6 +93,20 @@ _MAX_VALUE_WORDS = {
 _DIGIT_GROUP = re.compile(r"[\dOolI|SB]{4}")
 _PAN_SHAPED = re.compile(r"(?=(?:.*\d){2})(?=(?:.*[A-Z]){2})[A-Z0-9]{10}")
 
+# Cards often print a value under its label, so these kinds are also looked for
+# on the next lines. The number is how many letters and digits a value has.
+_VALUE_LENGTH = {"date": 8, "aadhaar": 12, "pan": 10, "passport": 8, "pincode": 6}
+_LINES_BELOW = 2
+# What a misread value still looks like, so that it is checked and flagged.
+_D = r"[\dOolI|SB]"
+_BROKEN_VALUE = {
+    "date": re.compile(rf"{_D}{{1,2}}[/.-]{_D}{{1,2}}[/.-]{_D}{{2,4}}"),
+    "aadhaar": re.compile(rf"{_D}{{4}} ?{_D}{{4}} ?{_D}{{4}}"),
+    "pan": _PAN_SHAPED,
+    "passport": re.compile(r"(?=(?:.*\d){5})[A-Z0-9]{8}"),
+    "pincode": re.compile(rf"(?=(?:.*\d){{4}}){_D}{{6}}"),
+}
+
 
 def normalize_document_type(doc_type: str | None) -> str:
     value = (doc_type or "generic").strip().lower()
@@ -240,6 +254,81 @@ def _unlabelled_ids(words: list[dict], indices: list[int], doc_type: str):
                 yield "aadhaar", None, [i]
 
 
+def _has_value(kind: str, tokens: list[str], label: str) -> bool:
+    """True if the words after a label are its value, or a misread one. Stray
+    marks such as "3%" are neither."""
+    if any(
+        _valid_value(kind, " ".join(tokens[start : start + size]), label)
+        for size in range(1, _MAX_VALUE_WORDS[kind] + 1)
+        for start in range(len(tokens) - size + 1)
+    ):
+        return True
+    read = sum(c.isalnum() for t in tokens if any(map(str.isdigit, t)) for c in t)
+    return read >= _VALUE_LENGTH[kind] / 2
+
+
+def _value_on_line(words: list[dict], line: list[int], kind: str, label: str) -> list[int]:
+    """The unlabelled words on this line that are a value of this kind."""
+    free: list[int] = []
+    for i in line:
+        if words[i]["is_label_token"]:
+            break
+        if words[i]["field_label"] is None:
+            free.append(i)
+    windows = [
+        free[start : start + size]
+        for size in range(_MAX_VALUE_WORDS[kind], 0, -1)
+        for start in range(len(free) - size + 1)
+    ]
+    for window in windows:
+        if _valid_value(kind, " ".join(words[i]["text"] for i in window), label):
+            return window
+    # A misread value is less certain, so it has to be what the line starts with.
+    first = next((i for i in free if any(map(str.isalnum, words[i]["text"]))), None)
+    for window in windows:
+        text = " ".join(words[i]["text"] for i in window).strip(" .,;:")
+        if window[0] == first and _BROKEN_VALUE[kind].fullmatch(text):
+            return window
+    return []
+
+
+def attach_values_below(words: list[dict], doc_type: str | None = None) -> list[dict]:
+    """Labels values printed on the lines under their label, as on a PAN card.
+
+    Only for labels with nothing like a value beside them: a wrong date next to
+    "Date of Birth" is still that field's value. Marks that were taken for the
+    value lose the label, and those with digits get "stray_mark" so they are
+    still reviewed.
+    """
+    words = [dict(w) for w in words]
+    lines = group_lines(words)
+    for number, line in enumerate(lines):
+        for position, i in enumerate(line):
+            label = words[i].get("label_text")
+            kind = field_kind(label, doc_type)
+            if kind not in _VALUE_LENGTH:
+                continue
+            beside = []
+            for j in line[position + 1 :]:
+                if words[j]["is_label_token"]:
+                    break
+                beside.append(j)
+            if _has_value(kind, [words[j]["text"] for j in beside], label):
+                continue
+            for below in lines[number + 1 : number + 1 + _LINES_BELOW]:
+                value = _value_on_line(words, below, kind, label)
+                if value:
+                    for j in beside:
+                        words[j]["field_label"] = None
+                        words[j]["stray_mark"] = any(map(str.isdigit, words[j]["text"]))
+                    for j in value:
+                        words[j]["field_label"] = label
+                    break
+                if any(words[j]["is_label_token"] for j in below):
+                    break  # what follows belongs to that label
+    return words
+
+
 def check_structured_values(
     words: list[dict], doc_type: str | None = None
 ) -> tuple[list[bool], dict[int, list[str]]]:
@@ -259,6 +348,9 @@ def check_structured_values(
             flags[i] = position in invalid
             if flags[i]:
                 suggestions[i] = _suggest(kind, words[i]["text"])
+    for i, word in enumerate(words):
+        if word.get("stray_mark"):
+            flags[i], suggestions[i] = True, []
     return flags, suggestions
 
 

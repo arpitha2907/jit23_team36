@@ -158,9 +158,14 @@ def _find_colon_labels(
             if found and found[0] < len(texts):
                 labels.append((end - found[0], end, found[1]))
                 continue
-            text = " ".join(texts).strip(" :")
-            if text and len(texts) <= _MAX_COLON_LABEL_TOKENS:
-                labels.append((0, end, text))
+            # A date or number before the label is another field's value.
+            start = max(
+                (n for n, t in enumerate(texts, 1) if sum(map(str.isdigit, t)) >= 4), default=0
+            )
+            start = start if start < len(texts) else 0
+            text = " ".join(texts[start:]).strip(" :")
+            if text and len(texts) - start <= _MAX_COLON_LABEL_TOKENS:
+                labels.append((start, end, text))
             continue
         found = _ending_label(texts, KNOWN_LABELS + _COLON_ONLY_LABELS)
         if found:
@@ -206,6 +211,8 @@ def annotate_field_labels(words: List[dict]) -> List[dict]:
       - is_label_token: True if this word is part of a detected field label
       - field_label: the matched label string if this word is that
         field's *value*, else None
+    The last word of each label also gets label_text, the matched label, so
+    that a label with nothing after it can still be found.
 
     Words on lines where no label could be confidently identified are left
     untouched (is_label_token=False, field_label=None) -- they're simply
@@ -229,6 +236,7 @@ def annotate_field_labels(words: List[dict]) -> List[dict]:
             value_end = len(line_indices) if is_last else labels[number + 1][0]
             for idx in line_indices[start:end]:
                 annotated[idx]["is_label_token"] = True
+            annotated[line_indices[end - 1]]["label_text"] = label_text
             for idx in line_indices[end:value_end]:
                 annotated[idx]["field_label"] = label_text
 
